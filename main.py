@@ -31,7 +31,6 @@ def run_web_server():
 
 
 def keep_alive_loop(interval_seconds=600):
-    """একটি মাত্র ব্যাকগ্রাউন্ড লুপ দিয়ে সার্ভার সচল রাখে।"""
     port = int(os.environ.get("PORT", 8080))
     external_url = (
         os.environ.get("KEEP_ALIVE_URL")
@@ -77,21 +76,40 @@ os.makedirs(LOG_DIR, exist_ok=True)
 
 def load_db():
     default_data = {
+        "next_uid": 1001,
         "users": {},
         "plans": {
-            "basic": {
-                "name": "Basic Plan",
-                "price": 1.0,
-                "limit": 2,
-                "ram_mb": 128,
-                "days": 30,
+            "free": {
+                "name": "Free Plan",
+                "price": 0,
+                "bots": 1,
+                "duration": "1 ঘণ্টা",
+                "type": "hours",
+                "val": 1,
             },
-            "vip": {
-                "name": "VIP Plan",
-                "price": 3.0,
-                "limit": 5,
-                "ram_mb": 256,
-                "days": 30,
+            "1m": {
+                "name": "1 Month Plan",
+                "price": 300,
+                "bots": 1,
+                "duration": "30 দিন",
+                "type": "days",
+                "val": 30,
+            },
+            "2m": {
+                "name": "2 Months Plan",
+                "price": 400,
+                "bots": 2,
+                "duration": "60 দিন",
+                "type": "days",
+                "val": 60,
+            },
+            "3m": {
+                "name": "3 Months Plan",
+                "price": 600,
+                "bots": 3,
+                "duration": "90 দিন",
+                "type": "days",
+                "val": 90,
             },
         },
         "payment_numbers": {
@@ -101,6 +119,7 @@ def load_db():
         },
         "used_txids": [],
         "pending_payments": {},
+        "wallet_requests": {},
     }
 
     if not os.path.exists(DB_FILE):
@@ -110,6 +129,7 @@ def load_db():
     with open(DB_FILE, "r", encoding="utf-8") as f:
         data = json.load(f)
 
+    data.setdefault("next_uid", 1001)
     data.setdefault("users", {})
     data.setdefault("plans", default_data["plans"])
     data.setdefault("payment_numbers", default_data["payment_numbers"])
@@ -117,6 +137,7 @@ def load_db():
         data["payment_numbers"].setdefault(method, "01XXXXXXXXX")
     data.setdefault("used_txids", [])
     data.setdefault("pending_payments", {})
+    data.setdefault("wallet_requests", {})
     return data
 
 
@@ -139,15 +160,33 @@ def is_admin(message):
 def ensure_user(db, message):
     user_id = str(message.from_user.id)
     admin_flag = is_admin(message)
+    updated = False
+
     if user_id not in db["users"]:
+        custom_id = db.get("next_uid", 1001)
+        db["next_uid"] = custom_id + 1
         db["users"][user_id] = {
+            "custom_id": custom_id,
             "username": message.from_user.username or "",
+            "balance": 0.0,
             "plan": "Admin" if admin_flag else "Free",
             "limit": 9999 if admin_flag else 0,
             "ram_mb": 1024 if admin_flag else 128,
             "expiry": 9999999999 if admin_flag else 0,
             "files": [],
         }
+        updated = True
+    else:
+        if "custom_id" not in db["users"][user_id]:
+            custom_id = db.get("next_uid", 1001)
+            db["next_uid"] = custom_id + 1
+            db["users"][user_id]["custom_id"] = custom_id
+            updated = True
+        if "balance" not in db["users"][user_id]:
+            db["users"][user_id]["balance"] = 0.0
+            updated = True
+
+    if updated:
         save_db(db)
     return db["users"][user_id]
 
@@ -158,6 +197,7 @@ def main_menu(message):
         types.KeyboardButton("📤 ফাইল আপলোড করুন"),
         types.KeyboardButton("📂 আমার ফাইলসমূহ"),
         types.KeyboardButton("💎 প্ল্যান কিনুন"),
+        types.KeyboardButton("💰 ওয়ালেট / টাকা অ্যাড"),
         types.KeyboardButton("👤 প্রোফাইল"),
         types.KeyboardButton("📊 সার্ভার স্ট্যাটাস"),
         types.KeyboardButton("📞 অ্যাডমিন সাপোর্ট"),
@@ -197,9 +237,11 @@ def read_log_tail(user_id, file_name, lines=20):
 @bot.message_handler(commands=["start"])
 def send_welcome(message):
     db = load_db()
-    ensure_user(db, message)
+    user = ensure_user(db, message)
     text = (
-        f"স্বাগতম **{message.from_user.first_name}**! 👋\n\n"
+        f"স্বাগতম **{message.from_user.first_name}**! 👋\n"
+        f"🆔 আপনার ইউজার আইডি: `{user['custom_id']}`\n"
+        f"💰 ওয়ালেট ব্যালেন্স: **{user.get('balance', 0)} ৳**\n\n"
         "এটি একটি ২৪/৭ পাইথন টেলিগ্রাম বট হোস্টিং সিস্টেম।\n"
         "আপনার `.py` বট ফাইল আপলোড করে সহজেই পরিচালনা করতে পারবেন।"
     )
@@ -210,7 +252,7 @@ def send_welcome(message):
 
 @bot.message_handler(func=lambda m: m.text == "👤 প্রোফাইল")
 def profile(message):
-    user_id = str(message.from_user.id)
+    tg_id = str(message.from_user.id)
     db = load_db()
     user = ensure_user(db, message)
 
@@ -220,13 +262,220 @@ def profile(message):
     text = (
         f"👤 **আপনার প্রোফাইল তথ্য**\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🆔 ইউজার আইডি: `{user_id}`\n"
+        f"🆔 ইউজার আইডি: `{user.get('custom_id', tg_id)}`\n"
+        f"🔗 টেলিগ্রাম আইডি: `{tg_id}`\n"
+        f"💰 ওয়ালেট ব্যালেন্স: **{user.get('balance', 0)} ৳**\n"
         f"📦 প্ল্যান: **{user.get('plan', 'Free')}**\n"
         f"📊 স্ট্যাটাস: {status}\n"
         f"📁 ফাইল লিমিট: {len(user.get('files', []))} / {user.get('limit', 0)} টি\n"
         f"💾 RAM লিমিট: {user.get('ram_mb', 128)} MB"
     )
     bot.send_message(message.chat.id, text, parse_mode="Markdown")
+
+
+# ================= ওয়ালেট সিস্টেম (টাকা অ্যাড করা) =================
+@bot.message_handler(func=lambda m: m.text == "💰 ওয়ালেট / টাকা অ্যাড")
+def wallet_menu(message):
+    db = load_db()
+    user = ensure_user(db, message)
+
+    markup = types.InlineKeyboardMarkup(row_width=3)
+    markup.add(
+        types.InlineKeyboardButton("বিকাশ (bKash)", callback_data="addbal|bkash"),
+        types.InlineKeyboardButton("নগদ (Nagad)", callback_data="addbal|nagad"),
+        types.InlineKeyboardButton("রকেট (Rocket)", callback_data="addbal|rocket"),
+    )
+    text = (
+        f"💰 **আপনার ওয়ালেট**\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🆔 ইউজার আইডি: `{user['custom_id']}`\n"
+        f"💵 বর্তমান ব্যালেন্স: **{user.get('balance', 0)} ৳**\n\n"
+        "ওয়ালেটে টাকা জমা রাখতে নিচের যেকোনো একটি পেমেন্ট মাধ্যম সিলেক্ট করুন:"
+    )
+    bot.send_message(
+        message.chat.id, text, parse_mode="Markdown", reply_markup=markup
+    )
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("addbal|"))
+def select_wallet_method(call):
+    _, method = call.data.split("|", 1)
+    db = load_db()
+    numbers = db.get("payment_numbers", {})
+    number = numbers.get(method, "01XXXXXXXXX")
+    method_labels = {
+        "bkash": "বিকাশ (bKash)",
+        "nagad": "নগদ (Nagad)",
+        "rocket": "রকেট (Rocket)",
+    }
+    label = method_labels.get(method, method.upper())
+
+    text = (
+        f"💳 **পেমেন্ট মাধ্যম: {label}**\n"
+        f"📱 নম্বর (Send Money): `{number}`\n\n"
+        "উপরের নম্বরে টাকা পাঠানোর পর আপনি কত টাকা (৳) পাঠিয়েছেন তা লিখুন (যেমন: `300`):"
+    )
+    msg = bot.send_message(call.message.chat.id, text, parse_mode="Markdown")
+    bot.register_next_step_handler(msg, enter_wallet_amount, method)
+
+
+def enter_wallet_amount(message, method):
+    raw_amount = (message.text or "").strip()
+    try:
+        amount = float(raw_amount)
+        if amount <= 0:
+            raise ValueError("Invalid amount")
+    except ValueError:
+        bot.send_message(
+            message.chat.id,
+            "❌ সঠিক টাকার পরিমাণ লিখুন (যেমন: `300` বা `500`)। আবার চেষ্টা করুন।",
+            parse_mode="Markdown",
+        )
+        return
+
+    msg = bot.send_message(
+        message.chat.id,
+        f"🧾 আপনি **{amount} ৳** অ্যাড করতে চাচ্ছেন।\nএবার আপনার পেমেন্টের **Transaction ID (TxID)** পাঠান:",
+        parse_mode="Markdown",
+    )
+    bot.register_next_step_handler(msg, submit_wallet_txid, method, amount)
+
+
+def submit_wallet_txid(message, method, amount):
+    txid = (message.text or "").strip()
+    tg_id = str(message.from_user.id)
+    db = load_db()
+    user = ensure_user(db, message)
+
+    if len(txid) < 6:
+        bot.send_message(
+            message.chat.id, "❌ সঠিক Transaction / Order ID দিন।"
+        )
+        return
+
+    if txid in db["used_txids"]:
+        bot.send_message(
+            message.chat.id, "❌ এই Transaction ID ইতিমধ্যে ব্যবহৃত হয়েছে।"
+        )
+        return
+
+    req_id = f"w_{tg_id}_{int(time.time())}"
+    db["wallet_requests"][req_id] = {
+        "user_id": tg_id,
+        "custom_id": user["custom_id"],
+        "username": message.from_user.username or message.from_user.first_name,
+        "method": method,
+        "amount": amount,
+        "txid": txid,
+    }
+    save_db(db)
+
+    bot.send_message(
+        message.chat.id,
+        f"✅ আপনার **{amount} ৳** ওয়ালেট অ্যাড রিকোয়েস্ট অ্যাডমিনের কাছে পাঠানো হয়েছে।\nঅ্যাডমিন অনুমোদন (✅) দিলেই স্বয়ংক্রিয়ভাবে আপনার ওয়ালেটে টাকা যোগ হয়ে যাবে।",
+        parse_mode="Markdown",
+    )
+
+    admin_msg = (
+        f"💰 **নতুন ওয়ালেট ব্যালেন্স রিকোয়েস্ট**\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🆔 ইউজার আইডি: `{user['custom_id']}` (TG: `{tg_id}`)\n"
+        f"👤 নাম/ইউজার: @{message.from_user.username or 'N/A'}\n"
+        f"💵 টাকার পরিমাণ: **{amount} ৳**\n"
+        f"💳 মাধ্যম: **{method.upper()}**\n"
+        f"🧾 TxID: `{txid}`"
+    )
+    markup = types.InlineKeyboardMarkup()
+    markup.add(
+        types.InlineKeyboardButton("✅", callback_data=f"app_wal|{req_id}"),
+        types.InlineKeyboardButton("❌", callback_data=f"rej_wal|{req_id}"),
+    )
+    for aid in ADMIN_IDS:
+        try:
+            bot.send_message(
+                aid, admin_msg, parse_mode="Markdown", reply_markup=markup
+            )
+        except Exception:
+            pass
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data.startswith(("app_wal|", "rej_wal|"))
+)
+def handle_wallet_approval(call):
+    if not is_admin(call):
+        bot.answer_callback_query(
+            call.id, "শুধুমাত্র অ্যাডমিন অনুমোদন করতে পারবেন।", show_alert=True
+        )
+        return
+
+    action, req_id = call.data.split("|", 1)
+    db = load_db()
+    req = db["wallet_requests"].get(req_id)
+    if not req:
+        bot.answer_callback_query(
+            call.id, "রিকোয়েস্টটি পাওয়া যায়নি বা আগেই প্রসেস হয়েছে।"
+        )
+        return
+
+    uid = req["user_id"]
+    custom_id = req.get("custom_id", uid)
+    amount = float(req["amount"])
+    txid = req["txid"]
+
+    if action == "app_wal":
+        db["used_txids"].append(txid)
+        if uid not in db["users"]:
+            db["users"][uid] = {
+                "custom_id": custom_id,
+                "balance": 0.0,
+                "plan": "Free",
+                "limit": 0,
+                "ram_mb": 128,
+                "expiry": 0,
+                "files": [],
+            }
+
+        current_bal = float(db["users"][uid].get("balance", 0.0))
+        new_bal = current_bal + amount
+        db["users"][uid]["balance"] = new_bal
+        db["wallet_requests"].pop(req_id, None)
+        save_db(db)
+
+        bot.edit_message_text(
+            f"✅ অনুমোদিত! ইউজার আইডি `{custom_id}` এর ওয়ালেটে **{amount} ৳** যোগ করা হয়েছে।\n🧾 TxID: `{txid}`",
+            call.message.chat.id,
+            call.message.message_id,
+            parse_mode="Markdown",
+        )
+        try:
+            bot.send_message(
+                int(uid),
+                f"🎉 আপনার ওয়ালেটে **{amount} ৳** সফলভাবে যোগ হয়েছে!\n💰 বর্তমান ওয়ালেট ব্যালেন্স: **{new_bal} ৳**",
+                parse_mode="Markdown",
+            )
+        except Exception:
+            pass
+    else:
+        db["wallet_requests"].pop(req_id, None)
+        save_db(db)
+        bot.edit_message_text(
+            f"❌ বাতিল করা হয়েছে! ইউজার আইডি `{custom_id}` এর **{amount} ৳** রিকোয়েস্ট রিজেক্ট করা হলো।\n🧾 TxID: `{txid}`",
+            call.message.chat.id,
+            call.message.message_id,
+            parse_mode="Markdown",
+        )
+        try:
+            bot.send_message(
+                int(uid),
+                f"❌ আপনার **{amount} ৳** ওয়ালেট অ্যাড রিকোয়েস্ট (`{txid}`) বাতিল করা হয়েছে।",
+                parse_mode="Markdown",
+            )
+        except Exception:
+            pass
+
+
+# ====================================================================
 
 
 @bot.message_handler(func=lambda m: m.text == "📊 সার্ভার স্ট্যাটাস")
@@ -506,9 +755,11 @@ def file_control(call):
         )
 
 
+# ================= নতুন প্ল্যান সিস্টেম (আলাদা আলাদা মেসেজ ও ওয়ালেট পেমেন্টসহ) =================
 @bot.message_handler(func=lambda m: m.text == "💎 প্ল্যান কিনুন")
 def view_plans(message):
     db = load_db()
+    ensure_user(db, message)
     plans = db.get("plans", {})
     if not plans:
         bot.send_message(
@@ -516,53 +767,91 @@ def view_plans(message):
         )
         return
 
-    markup = types.InlineKeyboardMarkup(row_width=1)
     for key, plan in plans.items():
-        markup.add(
-            types.InlineKeyboardButton(
-                f"{plan['name']} - ${plan['price']} ({plan['limit']} বট / {plan['days']} দিন)",
-                callback_data=f"buy|{key}",
+        icon = "🎁" if plan["price"] == 0 else "💎"
+        markup = types.InlineKeyboardMarkup(row_width=2)
+        if plan["price"] == 0:
+            markup.add(
+                types.InlineKeyboardButton(
+                    "🎁 ফ্রি অ্যাক্টিভ করুন", callback_data=f"paymethod|{key}|wallet"
+                )
             )
+        else:
+            markup.add(
+                types.InlineKeyboardButton(
+                    "💰 ওয়ালেট ব্যালেন্স দিয়ে কিনুন",
+                    callback_data=f"paymethod|{key}|wallet",
+                )
+            )
+            markup.add(
+                types.InlineKeyboardButton(
+                    "বিকাশ (bKash)", callback_data=f"paymethod|{key}|bkash"
+                ),
+                types.InlineKeyboardButton(
+                    "নগদ (Nagad)", callback_data=f"paymethod|{key}|nagad"
+                ),
+                types.InlineKeyboardButton(
+                    "রকেট (Rocket)", callback_data=f"paymethod|{key}|rocket"
+                ),
+            )
+        text = (
+            f"{icon} **প্ল্যান: {plan['name']}**\n"
+            f"💰 মূল্য: {plan['price']} ৳ | 🤖 লিমিট: {plan['bots']} বট | ⏳ মেয়াদ: {plan['duration']}\n\n"
+            "নিচের যেকোনো একটি মাধ্যম সিলেক্ট করুন:"
         )
-    bot.send_message(
-        message.chat.id,
-        "💎 **হোস্টিং প্যাকেজসমূহ:**\nএকটি প্ল্যান বেছে নিন:",
-        parse_mode="Markdown",
-        reply_markup=markup,
-    )
-
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith("buy|"))
-def buy_plan(call):
-    plan_key = call.data.split("|", 1)[1]
-    db = load_db()
-    plan = db["plans"].get(plan_key)
-    if not plan:
-        return
-
-    markup = types.InlineKeyboardMarkup(row_width=3)
-    markup.add(
-        types.InlineKeyboardButton("বিকাশ (bKash)", callback_data=f"paymethod|{plan_key}|bkash"),
-        types.InlineKeyboardButton("নগদ (Nagad)", callback_data=f"paymethod|{plan_key}|nagad"),
-        types.InlineKeyboardButton("রকেট (Rocket)", callback_data=f"paymethod|{plan_key}|rocket"),
-    )
-
-    text = (
-        f"💳 **প্ল্যান: {plan['name']}**\n"
-        f"💰 মূল্য: **{plan['price']}** | 🤖 লিমিট: **{plan['limit']} বট** | ⏳ মেয়াদ: **{plan['days']} দিন**\n\n"
-        "নিচের যেকোনো একটি পেমেন্ট মাধ্যম সিলেক্ট করুন:"
-    )
-    bot.send_message(call.message.chat.id, text, parse_mode="Markdown", reply_markup=markup)
+        bot.send_message(
+            message.chat.id, text, parse_mode="Markdown", reply_markup=markup
+        )
 
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("paymethod|"))
 def select_payment_method(call):
     _, plan_key, method = call.data.split("|", 2)
+    tg_id = str(call.from_user.id)
     db = load_db()
     plan = db["plans"].get(plan_key)
     if not plan:
         return
 
+    # ওয়ালেট ব্যালেন্স বা ফ্রি প্ল্যানের মাধ্যমে সরাসরি কেনা
+    if method == "wallet":
+        user = db["users"].get(tg_id)
+        if not user:
+            bot.answer_callback_query(call.id, "প্রথমে /start দিন।")
+            return
+
+        price = float(plan["price"])
+        balance = float(user.get("balance", 0.0))
+
+        if balance < price:
+            bot.answer_callback_query(
+                call.id,
+                f"ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই! (আছে: {balance} ৳, প্রয়োজন: {price} ৳)",
+                show_alert=True,
+            )
+            return
+
+        user["balance"] = balance - price
+        duration_type = plan.get("type", "days")
+        val = plan.get("val", 30)
+        seconds_to_add = (
+            (val * 3600) if duration_type == "hours" else (val * 86400)
+        )
+        user["plan"] = plan["name"]
+        user["limit"] = plan["bots"]
+        user["ram_mb"] = 256
+        user["expiry"] = time.time() + seconds_to_add
+        save_db(db)
+
+        bot.send_message(
+            call.message.chat.id,
+            f"🎉 অভিনন্দন! আপনার **{plan['name']}** সফলভাবে চালু হয়েছে!\n"
+            f"💰 অবশিষ্ট ওয়ালেট ব্যালেন্স: **{user['balance']} ৳**",
+            parse_mode="Markdown",
+        )
+        return
+
+    # সরাসরি মোবাইল ব্যাংকিংয়ে পেমেন্ট
     numbers = db.get("payment_numbers", {})
     number = numbers.get(method, "01XXXXXXXXX")
     method_labels = {
@@ -574,7 +863,7 @@ def select_payment_method(call):
 
     text = (
         f"💳 **পেমেন্ট মাধ্যম: {label}**\n"
-        f"📦 প্ল্যান: **{plan['name']}** — মূল্য: **{plan['price']}**\n"
+        f"📦 প্ল্যান: **{plan['name']}** — মূল্য: **{plan['price']} ৳**\n"
         f"📱 নম্বর (Send Money): `{number}`\n\n"
         "পেমেন্ট সম্পন্ন করার পর **Transaction ID / Order ID** পাঠান:"
     )
@@ -586,6 +875,7 @@ def submit_txid(message, plan_key, method="bkash"):
     txid = (message.text or "").strip()
     user_id = str(message.from_user.id)
     db = load_db()
+    user = ensure_user(db, message)
 
     if len(txid) < 6:
         bot.send_message(
@@ -602,6 +892,7 @@ def submit_txid(message, plan_key, method="bkash"):
     req_id = f"{user_id}_{int(time.time())}"
     db["pending_payments"][req_id] = {
         "user_id": user_id,
+        "custom_id": user["custom_id"],
         "username": message.from_user.username or message.from_user.first_name,
         "plan_key": plan_key,
         "method": method,
@@ -616,20 +907,16 @@ def submit_txid(message, plan_key, method="bkash"):
 
     plan = db["plans"].get(plan_key, {})
     admin_msg = (
-        f"🔔 **নতুন পেমেন্ট রিকোয়েস্ট**\n"
-        f"👤 ইউজার: `{user_id}` (@{message.from_user.username or 'N/A'})\n"
+        f"🔔 **নতুন প্ল্যান পেমেন্ট রিকোয়েস্ট**\n"
+        f"🆔 ইউজার আইডি: `{user['custom_id']}` (TG: `{user_id}`)\n"
         f"📦 প্ল্যান: **{plan.get('name', plan_key)}**\n"
         f"💳 মাধ্যম: **{method.upper()}**\n"
         f"🧾 TxID: `{txid}`"
     )
     markup = types.InlineKeyboardMarkup()
     markup.add(
-        types.InlineKeyboardButton(
-            "✅ Approve", callback_data=f"approve_pay|{req_id}"
-        ),
-        types.InlineKeyboardButton(
-            "❌ Reject", callback_data=f"reject_pay|{req_id}"
-        ),
+        types.InlineKeyboardButton("✅", callback_data=f"approve_pay|{req_id}"),
+        types.InlineKeyboardButton("❌", callback_data=f"reject_pay|{req_id}"),
     )
     for aid in ADMIN_IDS:
         try:
@@ -660,6 +947,7 @@ def handle_payment_approval(call):
         return
 
     uid = req["user_id"]
+    custom_id = req.get("custom_id", uid)
     plan_key = req["plan_key"]
     txid = req["txid"]
     plan = db["plans"].get(plan_key)
@@ -668,21 +956,31 @@ def handle_payment_approval(call):
         db["used_txids"].append(txid)
         if uid not in db["users"]:
             db["users"][uid] = {
+                "custom_id": custom_id,
+                "balance": 0.0,
                 "plan": "Free",
                 "limit": 0,
                 "ram_mb": 128,
                 "expiry": 0,
                 "files": [],
             }
+
+        duration_type = plan.get("type", "days")
+        val = plan.get("val", 30)
+        seconds_to_add = (
+            (val * 3600) if duration_type == "hours" else (val * 86400)
+        )
+        new_expiry = time.time() + seconds_to_add
+
         db["users"][uid]["plan"] = plan["name"]
-        db["users"][uid]["limit"] = plan["limit"]
-        db["users"][uid]["ram_mb"] = plan.get("ram_mb", 128)
-        db["users"][uid]["expiry"] = time.time() + (plan["days"] * 86400)
+        db["users"][uid]["limit"] = plan["bots"]
+        db["users"][uid]["ram_mb"] = 256
+        db["users"][uid]["expiry"] = new_expiry
         db["pending_payments"].pop(req_id, None)
         save_db(db)
 
         bot.edit_message_text(
-            f"✅ Approved: `{txid}` for `{uid}`",
+            f"✅ Approved: `{txid}` (ইউজার আইডি: `{custom_id}`)",
             call.message.chat.id,
             call.message.message_id,
             parse_mode="Markdown",
@@ -690,7 +988,7 @@ def handle_payment_approval(call):
         try:
             bot.send_message(
                 int(uid),
-                f"🎉 আপনার **{plan['name']}** প্ল্যান অ্যাক্টিভ করা হয়েছে!",
+                f"🎉 আপনার **{plan['name']}** প্ল্যান অ্যাক্টিভ করা হয়েছে! মেয়াদের সময় বৃদ্ধি করা হলো।",
                 parse_mode="Markdown",
             )
         except Exception:
@@ -699,7 +997,7 @@ def handle_payment_approval(call):
         db["pending_payments"].pop(req_id, None)
         save_db(db)
         bot.edit_message_text(
-            f"❌ Rejected: `{txid}` for `{uid}`",
+            f"❌ Rejected: `{txid}` (ইউজার আইডি: `{custom_id}`)",
             call.message.chat.id,
             call.message.message_id,
             parse_mode="Markdown",
@@ -726,12 +1024,12 @@ def admin_panel(message):
     db = load_db()
     total_users = len(db["users"])
     active_bots = sum(1 for p in running_processes.values() if p.poll() is None)
-    pending_cnt = len(db["pending_payments"])
+    pending_cnt = len(db["pending_payments"]) + len(db["wallet_requests"])
     nums = db.get("payment_numbers", {})
 
     plans_lines = []
     for key, p in db.get("plans", {}).items():
-        plans_lines.append(f"• `{key}` ({p['name']}): **{p['price']}**")
+        plans_lines.append(f"• `{key}` ({p['name']}): **{p['price']} ৳**")
     plans_summary = "\n".join(plans_lines) if plans_lines else "কোনো প্ল্যান নেই"
 
     text = (
@@ -739,7 +1037,7 @@ def admin_panel(message):
         f"━━━━━━━━━━━━━━━━━━\n"
         f"👥 মোট ইউজার: {total_users} জন\n"
         f"🤖 চলমান বট: {active_bots} টি\n"
-        f"⏳ পেন্ডিং পেমেন্ট: {pending_cnt} টি\n\n"
+        f"⏳ পেন্ডিং রিকোয়েস্ট: {pending_cnt} টি\n\n"
         f"📱 **বর্তমান পেমেন্ট নম্বরসমূহ:**\n"
         f"• বিকাশ: `{nums.get('bkash', '01XXXXXXXXX')}`\n"
         f"• নগদ: `{nums.get('nagad', '01XXXXXXXXX')}`\n"
@@ -750,14 +1048,57 @@ def admin_panel(message):
         f"`/setpay bkash 017XXXXXXXX`\n"
         f"`/setpay nagad 018XXXXXXXX`\n"
         f"`/setpay rocket 019XXXXXXXX`\n\n"
-        f"2️⃣ প্ল্যানের দাম বদলাতে:\n"
-        f"`/editprice basic 150`\n"
-        f"`/editprice vip 350`\n\n"
-        f"3️⃣ নতুন প্ল্যান যোগ করতে:\n"
-        f"`/addplan নাম | দাম | লিমিট | দিন`\n"
-        f"উদাহরণ: `/addplan Pro Plan | 500 | 10 | 30`"
+        f"2️⃣ প্ল্যানের দাম বদলাতে (যেমন: `free`, `1m`, `2m`, `3m`):\n"
+        f"`/editprice 1m 350`\n\n"
+        f"3️⃣ ইউজারের ওয়ালেটে সরাসরি ব্যালেন্স দিতে (ইউজার আইডি দিয়ে):\n"
+        f"`/addbal 1001 500`"
     )
     bot.send_message(message.chat.id, text, parse_mode="Markdown")
+
+
+@bot.message_handler(commands=["addbal"])
+def admin_add_balance(message):
+    if not is_admin(message):
+        return
+    try:
+        parts = message.text.strip().split()
+        if len(parts) < 3:
+            raise ValueError("Invalid args")
+        target_id = parts[1].strip()
+        amount = float(parts[2].strip())
+
+        db = load_db()
+        found_uid = None
+        for uid, udata in db.get("users", {}).items():
+            if str(udata.get("custom_id")) == target_id or uid == target_id:
+                found_uid = uid
+                break
+
+        if not found_uid:
+            bot.send_message(
+                message.chat.id,
+                f"❌ `{target_id}` আইডির কোনো ইউজার পাওয়া যায়নি।",
+                parse_mode="Markdown",
+            )
+            return
+
+        db["users"][found_uid]["balance"] = (
+            float(db["users"][found_uid].get("balance", 0.0)) + amount
+        )
+        save_db(db)
+        new_bal = db["users"][found_uid]["balance"]
+
+        bot.send_message(
+            message.chat.id,
+            f"✅ ইউজার আইডি `{target_id}` এর ওয়ালেটে **{amount} ৳** যোগ করা হয়েছে। নতুন ব্যালেন্স: **{new_bal} ৳**",
+            parse_mode="Markdown",
+        )
+    except Exception:
+        bot.send_message(
+            message.chat.id,
+            "❌ সঠিক ফরম্যাট লিখুন:\n`/addbal 1001 500`",
+            parse_mode="Markdown",
+        )
 
 
 @bot.message_handler(commands=["setpay"])
@@ -824,47 +1165,13 @@ def edit_plan_price(message):
 
         bot.send_message(
             message.chat.id,
-            f"✅ **{plan_name}** (`{plan_key}`) এর নতুন দাম **{new_price}** সেট করা হয়েছে।",
+            f"✅ **{plan_name}** (`{plan_key}`) এর নতুন দাম **{new_price} ৳** সেট করা হয়েছে।",
             parse_mode="Markdown",
         )
     except Exception:
         bot.send_message(
             message.chat.id,
-            "❌ সঠিক ফরম্যাট লিখুন:\n`/editprice basic 150`",
-            parse_mode="Markdown",
-        )
-
-
-@bot.message_handler(commands=["addplan"])
-def add_new_plan(message):
-    if not is_admin(message):
-        return
-    try:
-        parts = message.text.replace("/addplan ", "", 1).split("|")
-        name = parts[0].strip()
-        price = float(parts[1].strip())
-        limit = int(parts[2].strip())
-        days = int(parts[3].strip())
-
-        db = load_db()
-        key = name.lower().replace(" ", "_")
-        db["plans"][key] = {
-            "name": name,
-            "price": price,
-            "limit": limit,
-            "ram_mb": 256,
-            "days": days,
-        }
-        save_db(db)
-        bot.send_message(
-            message.chat.id,
-            f"✅ নতুন প্ল্যান **{name}** যোগ করা হয়েছে।",
-            parse_mode="Markdown",
-        )
-    except Exception:
-        bot.send_message(
-            message.chat.id,
-            "❌ ফরম্যাট ভুল! লিখুন:\n`/addplan Pro Plan | 5 | 10 | 30`",
+            "❌ সঠিক ফরম্যাট লিখুন:\n`/editprice 1m 300`",
             parse_mode="Markdown",
         )
 
