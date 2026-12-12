@@ -62,6 +62,9 @@ def keep_alive_loop(interval_seconds=600):
 BOT_TOKEN = "9292821409:AAHIm7n-VsbbNETn2A3NLu0XQtmE6MCLaFg"
 ADMIN_IDS = [9273670444]
 ADMIN_USERNAME = "@Jihadvai607"
+
+REFERRAL_START_BONUS = 10.0
+REFERRAL_PAID_PLAN_BONUS = 20.0
 # ================================================
 
 bot = telebot.TeleBot(BOT_TOKEN)
@@ -147,6 +150,18 @@ def save_db(data):
 
 
 running_processes = {}
+BOT_USERNAME_CACHE = None
+
+
+def get_bot_username():
+    global BOT_USERNAME_CACHE
+    if not BOT_USERNAME_CACHE:
+        try:
+            me = bot.get_me()
+            BOT_USERNAME_CACHE = me.username or ""
+        except Exception:
+            BOT_USERNAME_CACHE = ""
+    return BOT_USERNAME_CACHE
 
 
 def is_admin(message):
@@ -174,21 +189,77 @@ def ensure_user(db, message):
             "ram_mb": 1024 if admin_flag else 128,
             "expiry": 9999999999 if admin_flag else 0,
             "files": [],
+            "referred_by": None,
+            "ref_count": 0,
+            "paid_ref_bonus_given": False,
         }
         updated = True
     else:
-        if "custom_id" not in db["users"][user_id]:
+        udata = db["users"][user_id]
+        if "custom_id" not in udata:
             custom_id = db.get("next_uid", 1001)
             db["next_uid"] = custom_id + 1
-            db["users"][user_id]["custom_id"] = custom_id
+            udata["custom_id"] = custom_id
             updated = True
-        if "balance" not in db["users"][user_id]:
-            db["users"][user_id]["balance"] = 0.0
+        if "balance" not in udata:
+            udata["balance"] = 0.0
+            updated = True
+        if "referred_by" not in udata:
+            udata["referred_by"] = None
+            updated = True
+        if "ref_count" not in udata:
+            udata["ref_count"] = 0
+            updated = True
+        if "paid_ref_bonus_given" not in udata:
+            udata["paid_ref_bonus_given"] = False
             updated = True
 
     if updated:
         save_db(db)
     return db["users"][user_id]
+
+
+def find_user_by_ref_code(db, code):
+    code_clean = (code or "").strip()
+    if not code_clean:
+        return None
+    for uid, udata in db.get("users", {}).items():
+        if str(udata.get("custom_id")) == code_clean or uid == code_clean:
+            return uid
+    return None
+
+
+def credit_paid_referral_bonus(db, referred_uid, plan):
+    if not plan or float(plan.get("price", 0)) <= 0:
+        return
+
+    referred_user = db.get("users", {}).get(referred_uid)
+    if not referred_user:
+        return
+
+    if referred_user.get("paid_ref_bonus_given"):
+        return
+
+    referrer_uid = referred_user.get("referred_by")
+    if not referrer_uid or referrer_uid not in db.get("users", {}):
+        return
+
+    referrer_user = db["users"][referrer_uid]
+    referrer_user["balance"] = (
+        float(referrer_user.get("balance", 0.0)) + REFERRAL_PAID_PLAN_BONUS
+    )
+    referred_user["paid_ref_bonus_given"] = True
+
+    try:
+        bot.send_message(
+            int(referrer_uid),
+            f"🎉 আপনার রেফার করা ইউজার একটি পেইড প্ল্যান (**{plan.get('name', 'Paid Plan')}**) কিনেছেন!\n"
+            f"💰 অতিরিক্ত রেফার বোনাস হিসেবে আপনার ওয়ালেটে **{REFERRAL_PAID_PLAN_BONUS:g} ৳** যোগ হয়েছে।\n"
+            f"💵 বর্তমান ব্যালেন্স: **{referrer_user['balance']} ৳**",
+            parse_mode="Markdown",
+        )
+    except Exception:
+        pass
 
 
 def main_menu(message):
@@ -198,6 +269,7 @@ def main_menu(message):
         types.KeyboardButton("📂 আমার ফাইলসমূহ"),
         types.KeyboardButton("💎 প্ল্যান কিনুন"),
         types.KeyboardButton("💰 ওয়ালেট / টাকা অ্যাড"),
+        types.KeyboardButton("🤝 রেফার করুন"),
         types.KeyboardButton("👤 প্রোফাইল"),
         types.KeyboardButton("📊 সার্ভার স্ট্যাটাস"),
         types.KeyboardButton("📞 অ্যাডমিন সাপোর্ট"),
@@ -236,8 +308,35 @@ def read_log_tail(user_id, file_name, lines=20):
 
 @bot.message_handler(commands=["start"])
 def send_welcome(message):
+    tg_id = str(message.from_user.id)
     db = load_db()
+    is_new_user = tg_id not in db.get("users", {})
     user = ensure_user(db, message)
+
+    parts = (message.text or "").strip().split()
+    if len(parts) > 1 and is_new_user and not user.get("referred_by"):
+        ref_code = parts[1].strip()
+        referrer_uid = find_user_by_ref_code(db, ref_code)
+        if referrer_uid and referrer_uid != tg_id:
+            user["referred_by"] = referrer_uid
+            referrer_user = db["users"][referrer_uid]
+            referrer_user["ref_count"] = int(referrer_user.get("ref_count", 0)) + 1
+            referrer_user["balance"] = (
+                float(referrer_user.get("balance", 0.0)) + REFERRAL_START_BONUS
+            )
+            save_db(db)
+
+            try:
+                bot.send_message(
+                    int(referrer_uid),
+                    f"🎉 নতুন ইউজার আপনার রেফার লিঙ্ক থেকে `/start` করেছেন!\n"
+                    f"💰 রেফার বোনাস হিসেবে আপনার ওয়ালেটে **{REFERRAL_START_BONUS:g} ৳** যোগ হয়েছে।\n"
+                    f"💵 বর্তমান ব্যালেন্স: **{referrer_user['balance']} ৳**",
+                    parse_mode="Markdown",
+                )
+            except Exception:
+                pass
+
     text = (
         f"স্বাগতম **{message.from_user.first_name}**! 👋\n"
         f"🆔 আপনার ইউজার আইডি: `{user['custom_id']}`\n"
@@ -248,6 +347,30 @@ def send_welcome(message):
     bot.send_message(
         message.chat.id, text, parse_mode="Markdown", reply_markup=main_menu(message)
     )
+
+
+@bot.message_handler(func=lambda m: m.text == "🤝 রেফার করুন")
+def referral_menu(message):
+    db = load_db()
+    user = ensure_user(db, message)
+    bot_uname = get_bot_username()
+    ref_code = user["custom_id"]
+    ref_link = (
+        f"https://t.me/{bot_uname}?start={ref_code}"
+        if bot_uname
+        else f"/start {ref_code}"
+    )
+
+    text = (
+        f"🤝 **রেফারেল সিস্টেম ও বোনাস নিয়ম**\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🔗 আপনার রেফার লিঙ্ক:\n`{ref_link}`\n"
+        f"👥 মোট রেফার: **{user.get('ref_count', 0)} জন**\n\n"
+        f"📌 **বোনাসের নিয়মাবলি:**\n"
+        f"• আপনার লিঙ্ক থেকে নতুন কেউ বটে ঢুকে `/start` করলে যাকে রেফার করবেন (আপনি রেফারার) শুধু **{REFERRAL_START_BONUS:g} টাকা** বোনাস পাবেন।\n"
+        f"• আপনার রেফারে যুক্ত হওয়া ইউজার যদি কোনো **পেইড প্ল্যান** কেনেন (ফ্রি প্ল্যান কিনলে হবে না), তাহলে প্রতি রেফারে অতিরিক্ত **{REFERRAL_PAID_PLAN_BONUS:g} টাকা** করে দেওয়া হবে।"
+    )
+    bot.send_message(message.chat.id, text, parse_mode="Markdown")
 
 
 @bot.message_handler(func=lambda m: m.text == "👤 প্রোফাইল")
@@ -434,6 +557,9 @@ def handle_wallet_approval(call):
                 "ram_mb": 128,
                 "expiry": 0,
                 "files": [],
+                "referred_by": None,
+                "ref_count": 0,
+                "paid_ref_bonus_given": False,
             }
 
         current_bal = float(db["users"][uid].get("balance", 0.0))
@@ -841,6 +967,7 @@ def select_payment_method(call):
         user["limit"] = plan["bots"]
         user["ram_mb"] = 256
         user["expiry"] = time.time() + seconds_to_add
+        credit_paid_referral_bonus(db, tg_id, plan)
         save_db(db)
 
         bot.send_message(
@@ -963,6 +1090,9 @@ def handle_payment_approval(call):
                 "ram_mb": 128,
                 "expiry": 0,
                 "files": [],
+                "referred_by": None,
+                "ref_count": 0,
+                "paid_ref_bonus_given": False,
             }
 
         duration_type = plan.get("type", "days")
@@ -977,6 +1107,7 @@ def handle_payment_approval(call):
         db["users"][uid]["ram_mb"] = 256
         db["users"][uid]["expiry"] = new_expiry
         db["pending_payments"].pop(req_id, None)
+        credit_paid_referral_bonus(db, uid, plan)
         save_db(db)
 
         bot.edit_message_text(
