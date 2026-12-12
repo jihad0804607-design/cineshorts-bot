@@ -3,6 +3,8 @@ import os
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 import telebot
 from flask import Flask
 from telebot import types
@@ -28,20 +30,39 @@ def run_web_server():
     app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
 
 
+def keep_alive_loop(interval_seconds=600):
+    """একটি মাত্র ব্যাকগ্রাউন্ড লুপ দিয়ে সার্ভার সচল রাখে।"""
+    port = int(os.environ.get("PORT", 8080))
+    external_url = (
+        os.environ.get("KEEP_ALIVE_URL")
+        or os.environ.get("RENDER_EXTERNAL_URL")
+        or ""
+    ).strip()
+    target_url = (
+        external_url.rstrip("/") + "/"
+        if external_url
+        else f"http://127.0.0.1:{port}/"
+    )
+
+    time.sleep(10)
+    while True:
+        try:
+            req = urllib.request.Request(
+                target_url, headers={"User-Agent": "KeepAliveBot/1.0"}
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                _ = resp.status
+        except (urllib.error.URLError, TimeoutError, Exception):
+            pass
+        time.sleep(interval_seconds)
+
+
 # =========================================================================
 
 # ================= কনফিগারেশন =================
 BOT_TOKEN = "9292821409:AAHIm7n-VsbbNETn2A3NLu0XQtmE6MCLaFg"
 ADMIN_IDS = [9273670444]
 ADMIN_USERNAME = "@Jihadvai607"
-
-# পেমেন্ট তথ্য (প্রয়োজনে নিজের বিকাশ/নগদ/বাইনান্স তথ্য দিন)
-PAYMENT_INFO = (
-    "💳 **পেমেন্ট মাধ্যমসমূহ:**\n"
-    "• **bKash / Nagad (Send Money):** `01XXXXXXXXX` (Personal)\n"
-    "• **Binance Pay ID:** `YOUR_BINANCE_UID`\n\n"
-    "পেমেন্ট করার পর **Transaction ID / Order ID** পাঠান।"
-)
 # ================================================
 
 bot = telebot.TeleBot(BOT_TOKEN)
@@ -55,34 +76,45 @@ os.makedirs(LOG_DIR, exist_ok=True)
 
 
 def load_db():
-    if not os.path.exists(DB_FILE):
-        default_data = {
-            "users": {},
-            "plans": {
-                "basic": {
-                    "name": "Basic Plan",
-                    "price": 1.0,
-                    "limit": 2,
-                    "ram_mb": 128,
-                    "days": 30,
-                },
-                "vip": {
-                    "name": "VIP Plan",
-                    "price": 3.0,
-                    "limit": 5,
-                    "ram_mb": 256,
-                    "days": 30,
-                },
+    default_data = {
+        "users": {},
+        "plans": {
+            "basic": {
+                "name": "Basic Plan",
+                "price": 1.0,
+                "limit": 2,
+                "ram_mb": 128,
+                "days": 30,
             },
-            "used_txids": [],
-            "pending_payments": {},
-        }
+            "vip": {
+                "name": "VIP Plan",
+                "price": 3.0,
+                "limit": 5,
+                "ram_mb": 256,
+                "days": 30,
+            },
+        },
+        "payment_numbers": {
+            "bkash": "01XXXXXXXXX",
+            "nagad": "01XXXXXXXXX",
+            "rocket": "01XXXXXXXXX",
+        },
+        "used_txids": [],
+        "pending_payments": {},
+    }
+
+    if not os.path.exists(DB_FILE):
         save_db(default_data)
         return default_data
+
     with open(DB_FILE, "r", encoding="utf-8") as f:
         data = json.load(f)
+
     data.setdefault("users", {})
-    data.setdefault("plans", {})
+    data.setdefault("plans", default_data["plans"])
+    data.setdefault("payment_numbers", default_data["payment_numbers"])
+    for method in ["bkash", "nagad", "rocket"]:
+        data["payment_numbers"].setdefault(method, "01XXXXXXXXX")
     data.setdefault("used_txids", [])
     data.setdefault("pending_payments", {})
     return data
@@ -508,16 +540,49 @@ def buy_plan(call):
     if not plan:
         return
 
+    markup = types.InlineKeyboardMarkup(row_width=3)
+    markup.add(
+        types.InlineKeyboardButton("বিকাশ (bKash)", callback_data=f"paymethod|{plan_key}|bkash"),
+        types.InlineKeyboardButton("নগদ (Nagad)", callback_data=f"paymethod|{plan_key}|nagad"),
+        types.InlineKeyboardButton("রকেট (Rocket)", callback_data=f"paymethod|{plan_key}|rocket"),
+    )
+
     text = (
         f"💳 **প্ল্যান: {plan['name']}**\n"
-        f"💰 মূল্য: **${plan['price']}** | 🤖 লিমিট: **{plan['limit']} বট** | ⏳ মেয়াদ: **{plan['days']} দিন**\n\n"
-        f"{PAYMENT_INFO}"
+        f"💰 মূল্য: **{plan['price']}** | 🤖 লিমিট: **{plan['limit']} বট** | ⏳ মেয়াদ: **{plan['days']} দিন**\n\n"
+        "নিচের যেকোনো একটি পেমেন্ট মাধ্যম সিলেক্ট করুন:"
+    )
+    bot.send_message(call.message.chat.id, text, parse_mode="Markdown", reply_markup=markup)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("paymethod|"))
+def select_payment_method(call):
+    _, plan_key, method = call.data.split("|", 2)
+    db = load_db()
+    plan = db["plans"].get(plan_key)
+    if not plan:
+        return
+
+    numbers = db.get("payment_numbers", {})
+    number = numbers.get(method, "01XXXXXXXXX")
+    method_labels = {
+        "bkash": "বিকাশ (bKash)",
+        "nagad": "নগদ (Nagad)",
+        "rocket": "রকেট (Rocket)",
+    }
+    label = method_labels.get(method, method.upper())
+
+    text = (
+        f"💳 **পেমেন্ট মাধ্যম: {label}**\n"
+        f"📦 প্ল্যান: **{plan['name']}** — মূল্য: **{plan['price']}**\n"
+        f"📱 নম্বর (Send Money): `{number}`\n\n"
+        "পেমেন্ট সম্পন্ন করার পর **Transaction ID / Order ID** পাঠান:"
     )
     msg = bot.send_message(call.message.chat.id, text, parse_mode="Markdown")
-    bot.register_next_step_handler(msg, submit_txid, plan_key)
+    bot.register_next_step_handler(msg, submit_txid, plan_key, method)
 
 
-def submit_txid(message, plan_key):
+def submit_txid(message, plan_key, method="bkash"):
     txid = (message.text or "").strip()
     user_id = str(message.from_user.id)
     db = load_db()
@@ -539,6 +604,7 @@ def submit_txid(message, plan_key):
         "user_id": user_id,
         "username": message.from_user.username or message.from_user.first_name,
         "plan_key": plan_key,
+        "method": method,
         "txid": txid,
     }
     save_db(db)
@@ -553,6 +619,7 @@ def submit_txid(message, plan_key):
         f"🔔 **নতুন পেমেন্ট রিকোয়েস্ট**\n"
         f"👤 ইউজার: `{user_id}` (@{message.from_user.username or 'N/A'})\n"
         f"📦 প্ল্যান: **{plan.get('name', plan_key)}**\n"
+        f"💳 মাধ্যম: **{method.upper()}**\n"
         f"🧾 TxID: `{txid}`"
     )
     markup = types.InlineKeyboardMarkup()
@@ -660,6 +727,12 @@ def admin_panel(message):
     total_users = len(db["users"])
     active_bots = sum(1 for p in running_processes.values() if p.poll() is None)
     pending_cnt = len(db["pending_payments"])
+    nums = db.get("payment_numbers", {})
+
+    plans_lines = []
+    for key, p in db.get("plans", {}).items():
+        plans_lines.append(f"• `{key}` ({p['name']}): **{p['price']}**")
+    plans_summary = "\n".join(plans_lines) if plans_lines else "কোনো প্ল্যান নেই"
 
     text = (
         f"⚙️ **অ্যাডমিন কন্ট্রোল প্যানেল**\n"
@@ -667,11 +740,99 @@ def admin_panel(message):
         f"👥 মোট ইউজার: {total_users} জন\n"
         f"🤖 চলমান বট: {active_bots} টি\n"
         f"⏳ পেন্ডিং পেমেন্ট: {pending_cnt} টি\n\n"
-        f"নতুন প্ল্যান যোগ করতে:\n"
+        f"📱 **বর্তমান পেমেন্ট নম্বরসমূহ:**\n"
+        f"• বিকাশ: `{nums.get('bkash', '01XXXXXXXXX')}`\n"
+        f"• নগদ: `{nums.get('nagad', '01XXXXXXXXX')}`\n"
+        f"• রকেট: `{nums.get('rocket', '01XXXXXXXXX')}`\n\n"
+        f"💎 **বর্তমান প্ল্যানের দাম:**\n{plans_summary}\n\n"
+        f"🛠 **অ্যাডমিন কমান্ডসমূহ:**\n"
+        f"1️⃣ নম্বর বদলাতে:\n"
+        f"`/setpay bkash 017XXXXXXXX`\n"
+        f"`/setpay nagad 018XXXXXXXX`\n"
+        f"`/setpay rocket 019XXXXXXXX`\n\n"
+        f"2️⃣ প্ল্যানের দাম বদলাতে:\n"
+        f"`/editprice basic 150`\n"
+        f"`/editprice vip 350`\n\n"
+        f"3️⃣ নতুন প্ল্যান যোগ করতে:\n"
         f"`/addplan নাম | দাম | লিমিট | দিন`\n"
-        f"উদাহরণ: `/addplan Pro Plan | 5 | 10 | 30`"
+        f"উদাহরণ: `/addplan Pro Plan | 500 | 10 | 30`"
     )
     bot.send_message(message.chat.id, text, parse_mode="Markdown")
+
+
+@bot.message_handler(commands=["setpay"])
+def set_payment_number(message):
+    if not is_admin(message):
+        return
+    try:
+        parts = message.text.strip().split()
+        if len(parts) < 3:
+            raise ValueError("Invalid args")
+        method = parts[1].lower().strip()
+        number = parts[2].strip()
+
+        if method not in ("bkash", "nagad", "rocket"):
+            bot.send_message(
+                message.chat.id,
+                "❌ মেথড শুধু `bkash`, `nagad` অথবা `rocket` হতে হবে।",
+                parse_mode="Markdown",
+            )
+            return
+
+        db = load_db()
+        db.setdefault("payment_numbers", {})
+        db["payment_numbers"][method] = number
+        save_db(db)
+
+        bot.send_message(
+            message.chat.id,
+            f"✅ **{method.upper()}** নম্বর আপডেট হয়ে `{number}` সেট হয়েছে।",
+            parse_mode="Markdown",
+        )
+    except Exception:
+        bot.send_message(
+            message.chat.id,
+            "❌ সঠিক ফরম্যাট লিখুন:\n`/setpay bkash 017XXXXXXXX`",
+            parse_mode="Markdown",
+        )
+
+
+@bot.message_handler(commands=["editprice"])
+def edit_plan_price(message):
+    if not is_admin(message):
+        return
+    try:
+        parts = message.text.strip().split()
+        if len(parts) < 3:
+            raise ValueError("Invalid args")
+        plan_key = parts[1].lower().strip()
+        new_price = float(parts[2].strip())
+
+        db = load_db()
+        if plan_key not in db.get("plans", {}):
+            available = ", ".join(f"`{k}`" for k in db.get("plans", {}).keys())
+            bot.send_message(
+                message.chat.id,
+                f"❌ `{plan_key}` নামে কোনো প্ল্যান পাওয়া যায়নি। উপলব্ধ প্ল্যান: {available}",
+                parse_mode="Markdown",
+            )
+            return
+
+        db["plans"][plan_key]["price"] = new_price
+        save_db(db)
+        plan_name = db["plans"][plan_key]["name"]
+
+        bot.send_message(
+            message.chat.id,
+            f"✅ **{plan_name}** (`{plan_key}`) এর নতুন দাম **{new_price}** সেট করা হয়েছে।",
+            parse_mode="Markdown",
+        )
+    except Exception:
+        bot.send_message(
+            message.chat.id,
+            "❌ সঠিক ফরম্যাট লিখুন:\n`/editprice basic 150`",
+            parse_mode="Markdown",
+        )
 
 
 @bot.message_handler(commands=["addplan"])
@@ -709,5 +870,6 @@ def add_new_plan(message):
 
 
 threading.Thread(target=run_web_server, daemon=True).start()
+threading.Thread(target=keep_alive_loop, args=(600,), daemon=True).start()
 print("বট চালু হয়েছে...")
 bot.infinity_polling(skip_pending=True)
