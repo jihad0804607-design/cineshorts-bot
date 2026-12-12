@@ -65,6 +65,7 @@ ADMIN_USERNAME = "@Jihadvai607"
 
 REFERRAL_START_BONUS = 10.0
 REFERRAL_PAID_PLAN_BONUS = 20.0
+MIN_WALLET_ADD_AMOUNT = 1.0
 # ================================================
 
 bot = telebot.TeleBot(BOT_TOKEN)
@@ -412,7 +413,8 @@ def wallet_menu(message):
         f"💰 **আপনার ওয়ালেট**\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"🆔 ইউজার আইডি: `{user['custom_id']}`\n"
-        f"💵 বর্তমান ব্যালেন্স: **{user.get('balance', 0)} ৳**\n\n"
+        f"💵 বর্তমান ব্যালেন্স: **{user.get('balance', 0)} ৳**\n"
+        f"📥 অ্যাড লিমিট: **১ ৳ থেকে আনলিমিটেড** (সব মাধ্যমে Send Money)\n\n"
         "ওয়ালেটে টাকা জমা রাখতে নিচের যেকোনো একটি পেমেন্ট মাধ্যম সিলেক্ট করুন:"
     )
     bot.send_message(
@@ -434,9 +436,10 @@ def select_wallet_method(call):
     label = method_labels.get(method, method.upper())
 
     text = (
-        f"💳 **পেমেন্ট মাধ্যম: {label}**\n"
-        f"📱 নম্বর (Send Money): `{number}`\n\n"
-        "উপরের নম্বরে টাকা পাঠানোর পর আপনি কত টাকা (৳) পাঠিয়েছেন তা লিখুন (যেমন: `300`):"
+        f"💳 **পেমেন্ট মাধ্যম: {label} (Send Money)**\n"
+        f"📱 নম্বর (Send Money): `{number}`\n"
+        f"💵 লিমিট: **১ ৳ থেকে আনলিমিটেড**\n\n"
+        "উপরের নম্বরে Send Money করার পর আপনি কত টাকা (৳) পাঠিয়েছেন তা লিখুন (যেমন: `1`, `50` বা `500`):"
     )
     msg = bot.send_message(call.message.chat.id, text, parse_mode="Markdown")
     bot.register_next_step_handler(msg, enter_wallet_amount, method)
@@ -446,19 +449,19 @@ def enter_wallet_amount(message, method):
     raw_amount = (message.text or "").strip()
     try:
         amount = float(raw_amount)
-        if amount <= 0:
-            raise ValueError("Invalid amount")
+        if amount < MIN_WALLET_ADD_AMOUNT:
+            raise ValueError("Amount below minimum")
     except ValueError:
         bot.send_message(
             message.chat.id,
-            "❌ সঠিক টাকার পরিমাণ লিখুন (যেমন: `300` বা `500`)। আবার চেষ্টা করুন।",
+            f"❌ কমপক্ষে **{MIN_WALLET_ADD_AMOUNT:g} ৳** বা তার বেশি যেকোনো টাকার পরিমাণ লিখুন (যেমন: `1`, `50` বা `500`)। আবার চেষ্টা করুন।",
             parse_mode="Markdown",
         )
         return
 
     msg = bot.send_message(
         message.chat.id,
-        f"🧾 আপনি **{amount} ৳** অ্যাড করতে চাচ্ছেন।\nএবার আপনার পেমেন্টের **Transaction ID (TxID)** পাঠান:",
+        f"🧾 আপনি **{amount:g} ৳** অ্যাড করতে চাচ্ছেন।\nএবার আপনার পেমেন্টের **Transaction ID (TxID)** পাঠান:",
         parse_mode="Markdown",
     )
     bot.register_next_step_handler(msg, submit_wallet_txid, method, amount)
@@ -495,7 +498,7 @@ def submit_wallet_txid(message, method, amount):
 
     bot.send_message(
         message.chat.id,
-        f"✅ আপনার **{amount} ৳** ওয়ালেট অ্যাড রিকোয়েস্ট অ্যাডমিনের কাছে পাঠানো হয়েছে।\nঅ্যাডমিন অনুমোদন (✅) দিলেই স্বয়ংক্রিয়ভাবে আপনার ওয়ালেটে টাকা যোগ হয়ে যাবে।",
+        f"✅ আপনার **{amount:g} ৳** ওয়ালেট অ্যাড রিকোয়েস্ট অ্যাডমিনের কাছে পাঠানো হয়েছে।\nঅ্যাডমিন অনুমোদন (✅) দিলেই স্বয়ংক্রিয়ভাবে আপনার ওয়ালেটে টাকা যোগ হয়ে যাবে।",
         parse_mode="Markdown",
     )
 
@@ -504,8 +507,8 @@ def submit_wallet_txid(message, method, amount):
         f"━━━━━━━━━━━━━━━━━━\n"
         f"🆔 ইউজার আইডি: `{user['custom_id']}` (TG: `{tg_id}`)\n"
         f"👤 নাম/ইউজার: @{message.from_user.username or 'N/A'}\n"
-        f"💵 টাকার পরিমাণ: **{amount} ৳**\n"
-        f"💳 মাধ্যম: **{method.upper()}**\n"
+        f"💵 টাকার পরিমাণ: **{amount:g} ৳**\n"
+        f"💳 মাধ্যম: **{method.upper()} (Send Money)**\n"
         f"🧾 TxID: `{txid}`"
     )
     markup = types.InlineKeyboardMarkup()
@@ -569,7 +572,7 @@ def handle_wallet_approval(call):
         save_db(db)
 
         bot.edit_message_text(
-            f"✅ অনুমোদিত! ইউজার আইডি `{custom_id}` এর ওয়ালেটে **{amount} ৳** যোগ করা হয়েছে।\n🧾 TxID: `{txid}`",
+            f"✅ অনুমোদিত! ইউজার আইডি `{custom_id}` এর ওয়ালেটে **{amount:g} ৳** যোগ করা হয়েছে।\n🧾 TxID: `{txid}`",
             call.message.chat.id,
             call.message.message_id,
             parse_mode="Markdown",
@@ -577,7 +580,7 @@ def handle_wallet_approval(call):
         try:
             bot.send_message(
                 int(uid),
-                f"🎉 আপনার ওয়ালেটে **{amount} ৳** সফলভাবে যোগ হয়েছে!\n💰 বর্তমান ওয়ালেট ব্যালেন্স: **{new_bal} ৳**",
+                f"🎉 আপনার ওয়ালেটে **{amount:g} ৳** সফলভাবে যোগ হয়েছে!\n💰 বর্তমান ওয়ালেট ব্যালেন্স: **{new_bal} ৳**",
                 parse_mode="Markdown",
             )
         except Exception:
@@ -586,7 +589,7 @@ def handle_wallet_approval(call):
         db["wallet_requests"].pop(req_id, None)
         save_db(db)
         bot.edit_message_text(
-            f"❌ বাতিল করা হয়েছে! ইউজার আইডি `{custom_id}` এর **{amount} ৳** রিকোয়েস্ট রিজেক্ট করা হলো।\n🧾 TxID: `{txid}`",
+            f"❌ বাতিল করা হয়েছে! ইউজার আইডি `{custom_id}` এর **{amount:g} ৳** রিকোয়েস্ট রিজেক্ট করা হলো।\n🧾 TxID: `{txid}`",
             call.message.chat.id,
             call.message.message_id,
             parse_mode="Markdown",
@@ -594,7 +597,7 @@ def handle_wallet_approval(call):
         try:
             bot.send_message(
                 int(uid),
-                f"❌ আপনার **{amount} ৳** ওয়ালেট অ্যাড রিকোয়েস্ট (`{txid}`) বাতিল করা হয়েছে।",
+                f"❌ আপনার **{amount:g} ৳** ওয়ালেট অ্যাড রিকোয়েস্ট (`{txid}`) বাতিল করা হয়েছে।",
                 parse_mode="Markdown",
             )
         except Exception:
@@ -978,7 +981,7 @@ def select_payment_method(call):
         )
         return
 
-    # সরাসরি মোবাইল ব্যাংকিংয়ে পেমেন্ট
+    # সরাসরি মোবাইল ব্যাংকিংয়ে পেমেন্ট (Send Money)
     numbers = db.get("payment_numbers", {})
     number = numbers.get(method, "01XXXXXXXXX")
     method_labels = {
@@ -989,10 +992,10 @@ def select_payment_method(call):
     label = method_labels.get(method, method.upper())
 
     text = (
-        f"💳 **পেমেন্ট মাধ্যম: {label}**\n"
+        f"💳 **পেমেন্ট মাধ্যম: {label} (Send Money)**\n"
         f"📦 প্ল্যান: **{plan['name']}** — মূল্য: **{plan['price']} ৳**\n"
         f"📱 নম্বর (Send Money): `{number}`\n\n"
-        "পেমেন্ট সম্পন্ন করার পর **Transaction ID / Order ID** পাঠান:"
+        "Send Money সম্পন্ন করার পর **Transaction ID / Order ID** পাঠান:"
     )
     msg = bot.send_message(call.message.chat.id, text, parse_mode="Markdown")
     bot.register_next_step_handler(msg, submit_txid, plan_key, method)
@@ -1037,7 +1040,7 @@ def submit_txid(message, plan_key, method="bkash"):
         f"🔔 **নতুন প্ল্যান পেমেন্ট রিকোয়েস্ট**\n"
         f"🆔 ইউজার আইডি: `{user['custom_id']}` (TG: `{user_id}`)\n"
         f"📦 প্ল্যান: **{plan.get('name', plan_key)}**\n"
-        f"💳 মাধ্যম: **{method.upper()}**\n"
+        f"💳 মাধ্যম: **{method.upper()} (Send Money)**\n"
         f"🧾 TxID: `{txid}`"
     )
     markup = types.InlineKeyboardMarkup()
@@ -1169,7 +1172,7 @@ def admin_panel(message):
         f"👥 মোট ইউজার: {total_users} জন\n"
         f"🤖 চলমান বট: {active_bots} টি\n"
         f"⏳ পেন্ডিং রিকোয়েস্ট: {pending_cnt} টি\n\n"
-        f"📱 **বর্তমান পেমেন্ট নম্বরসমূহ:**\n"
+        f"📱 **বর্তমান পেমেন্ট নম্বরসমূহ (Send Money):**\n"
         f"• বিকাশ: `{nums.get('bkash', '01XXXXXXXXX')}`\n"
         f"• নগদ: `{nums.get('nagad', '01XXXXXXXXX')}`\n"
         f"• রকেট: `{nums.get('rocket', '01XXXXXXXXX')}`\n\n"
@@ -1221,7 +1224,7 @@ def admin_add_balance(message):
 
         bot.send_message(
             message.chat.id,
-            f"✅ ইউজার আইডি `{target_id}` এর ওয়ালেটে **{amount} ৳** যোগ করা হয়েছে। নতুন ব্যালেন্স: **{new_bal} ৳**",
+            f"✅ ইউজার আইডি `{target_id}` এর ওয়ালেটে **{amount:g} ৳** যোগ করা হয়েছে। নতুন ব্যালেন্স: **{new_bal} ৳**",
             parse_mode="Markdown",
         )
     except Exception:
@@ -1296,7 +1299,7 @@ def edit_plan_price(message):
 
         bot.send_message(
             message.chat.id,
-            f"✅ **{plan_name}** (`{plan_key}`) এর নতুন দাম **{new_price} ৳** সেট করা হয়েছে।",
+            f"✅ **{plan_name}** (`{plan_key}`) এর নতুন দাম **{new_price:g} ৳** সেট করা হয়েছে।",
             parse_mode="Markdown",
         )
     except Exception:
