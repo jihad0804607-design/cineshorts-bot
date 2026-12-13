@@ -80,6 +80,14 @@ bot = telebot.TeleBot(BOT_TOKEN)
 db_lock = threading.Lock()
 running_processes = {}
 
+DEFAULT_PLANS_DATA = [
+    # (plan_key, name, price, file_limit, ram_mb, days, duration_seconds, duration_label)
+    ("free_1h", "Free Trial (1 Hour)", 0.0, 1, 128, 1, 3600, "১ ঘণ্টা"),
+    ("month_1", "1 Month Plan", 250.0, 2, 256, 30, 30 * 86400, "৩০ দিন (১ মাস)"),
+    ("month_2", "2 Months Plan", 450.0, 4, 256, 60, 60 * 86400, "৬০ দিন (২ মাস)"),
+    ("month_3", "3 Months Plan", 600.0, 5, 512, 90, 90 * 86400, "৯০ দিন (৩ মাস)"),
+]
+
 
 def get_conn():
     conn = sqlite3.connect(DB_FILE, check_same_thread=False)
@@ -92,6 +100,42 @@ def _ensure_column(cur, table, col_name, col_def):
     cols = {r["name"] for r in cur.fetchall()}
     if col_name not in cols:
         cur.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+
+
+def _format_duration_label(seconds, fallback_days=0):
+    sec = float(seconds or 0)
+    if sec <= 0 and fallback_days:
+        sec = float(fallback_days) * 86400.0
+    if sec < 3600:
+        mins = max(1, int(round(sec / 60)))
+        return f"{mins} মিনিট"
+    if sec < 86400:
+        hrs = int(sec // 3600)
+        rem_mins = int((sec % 3600) // 60)
+        return f"{hrs} ঘণ্টা {rem_mins} মিনিট" if rem_mins else f"{hrs} ঘণ্টা"
+    days = round(sec / 86400.0, 1)
+    days_int = int(days) if days.is_integer() else days
+    if days_int == 30:
+        return "৩০ দিন (১ মাস)"
+    if days_int == 60:
+        return "৬০ দিন (২ মাস)"
+    if days_int == 90:
+        return "৯০ দিন (৩ মাস)"
+    return f"{days_int} দিন"
+
+
+def _format_remaining_time(seconds_left):
+    if seconds_left <= 0:
+        return "মেয়াদ শেষ"
+    if seconds_left < 3600:
+        mins = max(1, int(seconds_left // 60))
+        return f"প্রায় {mins} মিনিট বাকি"
+    if seconds_left < 86400:
+        hrs = int(seconds_left // 3600)
+        mins = int((seconds_left % 3600) // 60)
+        return f"প্রায় {hrs} ঘণ্টা {mins} মিনিট বাকি" if mins else f"প্রায় {hrs} ঘণ্টা বাকি"
+    rem_days = max(1, int(seconds_left // 86400))
+    return f"প্রায় {rem_days} দিন বাকি"
 
 
 def init_db():
@@ -122,9 +166,20 @@ def init_db():
                 price REAL NOT NULL,
                 file_limit INTEGER NOT NULL,
                 ram_mb INTEGER DEFAULT 256,
-                days INTEGER NOT NULL
+                days INTEGER NOT NULL,
+                duration_seconds REAL DEFAULT 2592000,
+                duration_label TEXT DEFAULT ''
             )
             """)
+        _ensure_column(cur, "plans", "duration_seconds", "REAL DEFAULT 2592000")
+        _ensure_column(cur, "plans", "duration_label", "TEXT DEFAULT ''")
+
+        cur.execute("""
+            UPDATE plans
+            SET duration_seconds = days * 86400.0
+            WHERE duration_seconds IS NULL OR duration_seconds <= 0
+            """)
+
         cur.execute("""
             CREATE TABLE IF NOT EXISTS used_txids (
                 txid TEXT PRIMARY KEY
@@ -145,16 +200,14 @@ def init_db():
             cur, "pending_payments", "photo_file_id", "TEXT DEFAULT ''"
         )
 
-        cur.execute("SELECT COUNT(*) AS cnt FROM plans")
-        if cur.fetchone()["cnt"] == 0:
-            default_plans = [
-                ("basic", "Basic Plan", 1.0, 2, 128, 30),
-                ("vip", "VIP Plan", 3.0, 5, 256, 30),
-            ]
-            cur.executemany(
-                "INSERT INTO plans (plan_key, name, price, file_limit, ram_mb, days) VALUES (?, ?, ?, ?, ?, ?)",
-                default_plans,
-            )
+        cur.executemany(
+            """
+            INSERT OR IGNORE INTO plans
+                (plan_key, name, price, file_limit, ram_mb, days, duration_seconds, duration_label)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            DEFAULT_PLANS_DATA,
+        )
 
         conn.commit()
         conn.close()
@@ -251,9 +304,16 @@ def update_user_files(user_id_str, files_list):
         conn.close()
 
 
-def apply_plan_to_user(user_id_str, plan_name, file_limit, ram_mb, days):
+def apply_plan_to_user(
+    user_id_str, plan_name, file_limit, ram_mb, days, duration_seconds=None
+):
     uid = str(user_id_str)
     now = time.time()
+    dur_sec = (
+        float(duration_seconds)
+        if duration_seconds is not None and float(duration_seconds) > 0
+        else float(days) * 86400.0
+    )
     with db_lock:
         conn = get_conn()
         cur = conn.cursor()
@@ -261,7 +321,7 @@ def apply_plan_to_user(user_id_str, plan_name, file_limit, ram_mb, days):
         row = cur.fetchone()
         current_expiry = float(row["expiry"] or 0) if row else 0.0
         base_time = current_expiry if current_expiry > now else now
-        new_expiry = base_time + (float(days) * 86400.0)
+        new_expiry = base_time + dur_sec
         new_warned = 0 if (new_expiry - now) > WARN_BEFORE_SECONDS else 1
 
         if row is None:
@@ -357,12 +417,21 @@ def get_all_plans():
         cur = conn.cursor()
         cur.execute("SELECT * FROM plans")
         for row in cur.fetchall():
+            days_val = int(row["days"] or 0)
+            dur_sec = float(row["duration_seconds"] or 0)
+            if dur_sec <= 0:
+                dur_sec = float(days_val) * 86400.0
+            dur_label = row["duration_label"] or _format_duration_label(
+                dur_sec, days_val
+            )
             plans[row["plan_key"]] = {
                 "name": row["name"],
                 "price": float(row["price"]),
                 "limit": int(row["file_limit"]),
                 "ram_mb": int(row["ram_mb"]),
-                "days": int(row["days"]),
+                "days": days_val,
+                "duration_seconds": dur_sec,
+                "duration_label": dur_label,
             }
         conn.close()
     return plans
@@ -564,7 +633,7 @@ def expiry_monitor_loop():
                     and (expiry - now) <= WARN_BEFORE_SECONDS
                     and not warned_24h
                 ):
-                    rem_hours = max(1, int((expiry - now) // 3600))
+                    rem_text = _format_remaining_time(expiry - now)
                     with db_lock:
                         conn = get_conn()
                         cur = conn.cursor()
@@ -579,7 +648,7 @@ def expiry_monitor_loop():
                         bot.send_message(
                             int(uid),
                             f"⚠️ **মেয়াদ শেষ হওয়ার সতর্কবার্তা!**\n"
-                            f"আপনার **{plan_name}** প্ল্যানের মেয়াদ প্রায় **{rem_hours} ঘণ্টা** পর শেষ হয়ে যাবে। "
+                            f"আপনার **{plan_name}** প্ল্যানের মেয়াদ **{rem_text}** শেষ হয়ে যাবে। "
                             "মেয়াদ শেষে আপনার হোস্টেড বটগুলো স্বয়ংক্রিয়ভাবে বন্ধ হয়ে যাবে।",
                             parse_mode="Markdown",
                         )
@@ -620,8 +689,7 @@ def profile(message):
     if is_admin(message):
         expiry_txt = "আনলিমিটেড"
     elif user.get("expiry", 0) > time.time():
-        rem_days = max(1, int((user["expiry"] - time.time()) // 86400))
-        expiry_txt = f"প্রায় {rem_days} দিন বাকি"
+        expiry_txt = _format_remaining_time(user["expiry"] - time.time())
     else:
         expiry_txt = "নেই"
 
@@ -933,6 +1001,13 @@ def file_control(call):
         )
 
 
+def _format_price_bdt(price):
+    val = float(price or 0)
+    if val <= 0:
+        return "ফ্রি (৳0)"
+    return f"৳{int(val)}" if val.is_integer() else f"৳{val}"
+
+
 @bot.message_handler(func=lambda m: m.text == "💎 প্ল্যান কিনুন")
 def view_plans(message):
     if check_banned(message):
@@ -946,9 +1021,10 @@ def view_plans(message):
 
     markup = types.InlineKeyboardMarkup(row_width=1)
     for key, plan in plans.items():
+        price_txt = _format_price_bdt(plan["price"])
         markup.add(
             types.InlineKeyboardButton(
-                f"{plan['name']} - ${plan['price']} ({plan['limit']} বট / {plan['days']} দিন)",
+                f"{plan['name']} - {price_txt} ({plan['limit']} বট / {plan['duration_label']})",
                 callback_data=f"buy|{key}",
             )
         )
@@ -969,9 +1045,29 @@ def buy_plan(call):
         bot.answer_callback_query(call.id, "প্ল্যানটি পাওয়া যায়নি।")
         return
 
+    if float(plan["price"]) <= 0:
+        uid = str(call.from_user.id)
+        apply_plan_to_user(
+            uid,
+            plan["name"],
+            plan["limit"],
+            plan["ram_mb"],
+            plan["days"],
+            duration_seconds=plan["duration_seconds"],
+        )
+        bot.answer_callback_query(call.id, "ফ্রি প্ল্যান চালু হয়েছে!")
+        bot.send_message(
+            call.message.chat.id,
+            f"🎁 **{plan['name']}** অ্যাক্টিভ করা হয়েছে!\n"
+            f"⏳ মেয়াদ: **{plan['duration_label']}** | 🤖 বট লিমিট: **{plan['limit']}**",
+            parse_mode="Markdown",
+        )
+        return
+
+    price_txt = _format_price_bdt(plan["price"])
     text = (
         f"💳 **প্ল্যান: {plan['name']}**\n"
-        f"💰 মূল্য: **${plan['price']}** | 🤖 লিমিট: **{plan['limit']} বট** | ⏳ মেয়াদ: **{plan['days']} দিন**\n\n"
+        f"💰 মূল্য: **{price_txt}** | 🤖 লিমিট: **{plan['limit']} বট** | ⏳ মেয়াদ: **{plan['duration_label']}**\n\n"
         f"{PAYMENT_INFO}"
     )
     msg = bot.send_message(call.message.chat.id, text, parse_mode="Markdown")
@@ -1112,6 +1208,15 @@ def handle_payment_approval(call):
                     (txid,),
                 )
 
+            plan_cols = set(plan_row.keys())
+            dur_sec = (
+                float(plan_row["duration_seconds"] or 0)
+                if "duration_seconds" in plan_cols
+                else 0.0
+            )
+            if dur_sec <= 0:
+                dur_sec = float(plan_row["days"] or 0) * 86400.0
+
             now = time.time()
             cur.execute("SELECT expiry FROM users WHERE user_id = ?", (uid,))
             urow = cur.fetchone()
@@ -1120,7 +1225,7 @@ def handle_payment_approval(call):
                 if (urow and float(urow["expiry"] or 0) > now)
                 else now
             )
-            new_expiry = base_time + (float(plan_row["days"]) * 86400.0)
+            new_expiry = base_time + dur_sec
             new_warned = 0 if (new_expiry - now) > WARN_BEFORE_SECONDS else 1
 
             if urow is None:
@@ -1359,6 +1464,8 @@ def add_new_plan(message):
         price = float(parts[1])
         limit = int(parts[2])
         days = int(parts[3])
+        dur_sec = float(days) * 86400.0
+        dur_label = _format_duration_label(dur_sec, days)
         key = re.sub(r"[^a-z0-9_]+", "_", name.lower()).strip("_") or f"plan_{int(time.time())}"
 
         with db_lock:
@@ -1366,15 +1473,17 @@ def add_new_plan(message):
             cur = conn.cursor()
             cur.execute(
                 """
-                INSERT INTO plans (plan_key, name, price, file_limit, ram_mb, days)
-                VALUES (?, ?, ?, ?, 256, ?)
+                INSERT INTO plans (plan_key, name, price, file_limit, ram_mb, days, duration_seconds, duration_label)
+                VALUES (?, ?, ?, ?, 256, ?, ?, ?)
                 ON CONFLICT(plan_key) DO UPDATE SET
                     name = excluded.name,
                     price = excluded.price,
                     file_limit = excluded.file_limit,
-                    days = excluded.days
+                    days = excluded.days,
+                    duration_seconds = excluded.duration_seconds,
+                    duration_label = excluded.duration_label
                 """,
-                (key, name, price, limit, days),
+                (key, name, price, limit, days, dur_sec, dur_label),
             )
             conn.commit()
             conn.close()
