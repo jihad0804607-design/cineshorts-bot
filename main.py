@@ -48,6 +48,10 @@ if not ADMIN_IDS:
 
 ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "@Jihadvai607").strip()
 
+# রেফারেল ও ওয়ালেট কনফিগারেশন
+REFERRAL_START_BONUS = float(os.environ.get("REFERRAL_START_BONUS", "10.0"))
+REFERRAL_PAID_BONUS = float(os.environ.get("REFERRAL_PAID_BONUS", "20.0"))
+
 # পারসিস্টেন্ট ডিস্ক থাকলে (যেমন: /var/data) STORAGE_DIR ও DB_PATH সেখানে দিলে রিস্টার্টে ডেটা সুরক্ষিত থাকে
 BASE_STORAGE_DIR = os.environ.get("STORAGE_DIR", ".").strip() or "."
 os.makedirs(BASE_STORAGE_DIR, exist_ok=True)
@@ -67,11 +71,17 @@ if os.path.dirname(DB_FILE):
 EXPIRY_CHECK_INTERVAL = int(os.environ.get("EXPIRY_CHECK_INTERVAL", "60"))
 WARN_BEFORE_SECONDS = 24 * 3600
 
+DEFAULT_PAYMENT_NUMBERS = {
+    "bkash": "01XXXXXXXXX",
+    "nagad": "01XXXXXXXXX",
+    "rocket": "01XXXXXXXXX",
+}
+
 PAYMENT_INFO = (
     "💳 **পেমেন্ট মাধ্যমসমূহ:**\n"
-    "• **bKash / Nagad (Send Money):** `01XXXXXXXXX` (Personal)\n"
+    "• **bKash / Nagad / Rocket (Send Money):** `01XXXXXXXXX` (Personal)\n"
     "• **Binance Pay ID:** `YOUR_BINANCE_UID`\n\n"
-    "পেমেন্ট করার পর **Transaction ID** অথবা **যে বিকাশ/নগদ নম্বর থেকে টাকা পাঠিয়েছেন তার শেষ ৩-৪টি ডিজিট** পাঠান (যেমন: `4829` অথবা `TXN987654`)।\n"
+    "পেমেন্ট করার পর **Transaction ID** অথবা **যে বিকাশ/নগদ/রকেট নম্বর থেকে টাকা পাঠিয়েছেন তার শেষ ৩-৪টি ডিজিট** পাঠান (যেমন: `4829` অথবা `TXN987654`)।\n"
     "📸 চাইলে **টাকা পাঠানোর স্ক্রিনশট** (ক্যাপশনে নম্বর/TxID সহ বা স্ক্রিনশট একাই) পাঠাতে পারেন।"
 )
 # ==============================================================================
@@ -79,14 +89,36 @@ PAYMENT_INFO = (
 bot = telebot.TeleBot(BOT_TOKEN)
 db_lock = threading.Lock()
 running_processes = {}
+BOT_USERNAME_CACHE = None
 
 DEFAULT_PLANS_DATA = [
     # (plan_key, name, price, file_limit, ram_mb, days, duration_seconds, duration_label)
-    ("free_1h", "Free Trial (1 Hour)", 0.0, 1, 128, 1, 3600, "১ ঘণ্টা"),
-    ("month_1", "1 Month Plan", 250.0, 2, 256, 30, 30 * 86400, "৩০ দিন (১ মাস)"),
-    ("month_2", "2 Months Plan", 450.0, 4, 256, 60, 60 * 86400, "৬০ দিন (২ মাস)"),
-    ("month_3", "3 Months Plan", 600.0, 5, 512, 90, 90 * 86400, "৯০ দিন (৩ মাস)"),
+    ("free_1h", "ফ্রি ট্রায়াল", 0.0, 1, 128, 1, 3600, "১ ঘণ্টা"),
+    ("month_1", "১ মাস প্ল্যান", 250.0, 2, 256, 30, 30 * 86400, "৩০ দিন (১ মাস)"),
+    ("month_2", "২ মাস প্ল্যান", 450.0, 4, 256, 60, 60 * 86400, "৬০ দিন (২ মাস)"),
+    ("month_3", "৩ মাস প্ল্যান", 600.0, 5, 512, 90, 90 * 86400, "৯০ দিন (৩ মাস)"),
 ]
+
+PAYMENT_METHODS = {
+    "bkash": "বিকাশ (bKash)",
+    "nagad": "নগদ (Nagad)",
+    "rocket": "রকেট (Rocket)",
+    "wallet": "ওয়ালেট (Wallet)",
+}
+
+
+def get_bot_username():
+    global BOT_USERNAME_CACHE
+    if BOT_USERNAME_CACHE:
+        return BOT_USERNAME_CACHE
+    try:
+        me = bot.get_me()
+        if me and me.username:
+            BOT_USERNAME_CACHE = me.username
+            return BOT_USERNAME_CACHE
+    except Exception:
+        pass
+    return "YourBotUsername"
 
 
 def get_conn():
@@ -138,6 +170,11 @@ def _format_remaining_time(seconds_left):
     return f"প্রায় {rem_days} দিন বাকি"
 
 
+def _format_bdt(amount):
+    val = float(amount or 0)
+    return f"৳{int(val)}" if val.is_integer() else f"৳{val:.2f}"
+
+
 def init_db():
     with db_lock:
         conn = get_conn()
@@ -153,11 +190,23 @@ def init_db():
                 banned INTEGER DEFAULT 0,
                 warned_24h INTEGER DEFAULT 0,
                 expired_notified INTEGER DEFAULT 0,
-                files_json TEXT DEFAULT '[]'
+                files_json TEXT DEFAULT '[]',
+                wallet_balance REAL DEFAULT 0.0,
+                referred_by TEXT DEFAULT '',
+                referral_count INTEGER DEFAULT 0,
+                referral_bonus_given INTEGER DEFAULT 0,
+                paid_ref_bonus_given INTEGER DEFAULT 0,
+                free_trial_used INTEGER DEFAULT 0
             )
             """)
         _ensure_column(cur, "users", "warned_24h", "INTEGER DEFAULT 0")
         _ensure_column(cur, "users", "expired_notified", "INTEGER DEFAULT 0")
+        _ensure_column(cur, "users", "wallet_balance", "REAL DEFAULT 0.0")
+        _ensure_column(cur, "users", "referred_by", "TEXT DEFAULT ''")
+        _ensure_column(cur, "users", "referral_count", "INTEGER DEFAULT 0")
+        _ensure_column(cur, "users", "referral_bonus_given", "INTEGER DEFAULT 0")
+        _ensure_column(cur, "users", "paid_ref_bonus_given", "INTEGER DEFAULT 0")
+        _ensure_column(cur, "users", "free_trial_used", "INTEGER DEFAULT 0")
 
         cur.execute("""
             CREATE TABLE IF NOT EXISTS plans (
@@ -193,11 +242,29 @@ def init_db():
                 plan_key TEXT NOT NULL,
                 txid TEXT NOT NULL,
                 proof_type TEXT DEFAULT 'Transaction ID',
-                photo_file_id TEXT DEFAULT ''
+                photo_file_id TEXT DEFAULT '',
+                payment_method TEXT DEFAULT 'bkash'
             )
             """)
         _ensure_column(
             cur, "pending_payments", "photo_file_id", "TEXT DEFAULT ''"
+        )
+        _ensure_column(
+            cur, "pending_payments", "payment_method", "TEXT DEFAULT 'bkash'"
+        )
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS payment_settings (
+                method_key TEXT PRIMARY KEY,
+                number_value TEXT NOT NULL
+            )
+            """)
+        cur.executemany(
+            """
+            INSERT OR IGNORE INTO payment_settings (method_key, number_value)
+            VALUES (?, ?)
+            """,
+            list(DEFAULT_PAYMENT_NUMBERS.items()),
         )
 
         cur.executemany(
@@ -213,11 +280,45 @@ def init_db():
         conn.close()
 
 
+def get_payment_numbers():
+    nums = dict(DEFAULT_PAYMENT_NUMBERS)
+    with db_lock:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute("SELECT method_key, number_value FROM payment_settings")
+        for row in cur.fetchall():
+            if row["method_key"] in nums and (row["number_value"] or "").strip():
+                nums[row["method_key"]] = row["number_value"].strip()
+        conn.close()
+    return nums
+
+
+def set_payment_number(method_key, number_value):
+    clean_num = (number_value or "").strip()
+    if method_key not in {"bkash", "nagad", "rocket"} or not clean_num:
+        return False
+    with db_lock:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO payment_settings (method_key, number_value)
+            VALUES (?, ?)
+            ON CONFLICT(method_key) DO UPDATE SET number_value = excluded.number_value
+            """,
+            (method_key, clean_num),
+        )
+        conn.commit()
+        conn.close()
+    return True
+
+
 def _row_to_user_dict(row):
     try:
         files = json.loads(row["files_json"] or "[]")
     except Exception:
         files = []
+    keys = set(row.keys())
     return {
         "username": row["username"] or "",
         "plan": row["plan"] or "Free",
@@ -228,6 +329,12 @@ def _row_to_user_dict(row):
         "warned_24h": bool(row["warned_24h"]),
         "expired_notified": bool(row["expired_notified"]),
         "files": files,
+        "wallet_balance": float(row["wallet_balance"]) if "wallet_balance" in keys and row["wallet_balance"] is not None else 0.0,
+        "referred_by": (row["referred_by"] or "") if "referred_by" in keys else "",
+        "referral_count": int(row["referral_count"] or 0) if "referral_count" in keys else 0,
+        "referral_bonus_given": bool(row["referral_bonus_given"]) if "referral_bonus_given" in keys else False,
+        "paid_ref_bonus_given": bool(row["paid_ref_bonus_given"]) if "paid_ref_bonus_given" in keys else False,
+        "free_trial_used": bool(row["free_trial_used"]) if "free_trial_used" in keys else False,
     }
 
 
@@ -244,10 +351,30 @@ def is_admin(obj):
     return is_admin_id(user.id, user.username or "")
 
 
+def _extract_referrer_id(message, raw_user_id):
+    text = (message.text or "").strip()
+    parts = text.split(maxsplit=1)
+    if len(parts) < 2:
+        return ""
+    payload = parts[1].strip()
+    ref_id = ""
+    if payload.startswith("ref_"):
+        ref_id = payload[4:].strip()
+    elif payload.isdigit():
+        ref_id = payload
+    if not ref_id or not ref_id.isdigit() or ref_id == str(raw_user_id):
+        return ""
+    return ref_id
+
+
 def ensure_user(message):
     user_id = str(message.from_user.id)
     uname = message.from_user.username or ""
     admin_flag = is_admin(message)
+    ref_candidate = _extract_referrer_id(message, user_id)
+
+    ref_bonus_to_send = 0.0
+    ref_owner_to_notify = ""
 
     with db_lock:
         conn = get_conn()
@@ -259,27 +386,111 @@ def ensure_user(message):
             limit_val = 9999 if admin_flag else 0
             ram_val = 1024 if admin_flag else 128
             expiry_val = 9999999999.0 if admin_flag else 0.0
+
+            valid_ref = ""
+            init_wallet = 0.0
+            bonus_given_flag = 0
+
+            if ref_candidate and not admin_flag:
+                cur.execute("SELECT user_id FROM users WHERE user_id = ?", (ref_candidate,))
+                if cur.fetchone() is not None:
+                    valid_ref = ref_candidate
+                    init_wallet = REFERRAL_START_BONUS
+                    bonus_given_flag = 1
+                    ref_bonus_to_send = REFERRAL_START_BONUS
+                    ref_owner_to_notify = valid_ref
+
             cur.execute(
                 """
-                INSERT INTO users (user_id, username, plan, file_limit, ram_mb, expiry, banned, warned_24h, expired_notified, files_json)
-                VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, '[]')
+                INSERT INTO users (
+                    user_id, username, plan, file_limit, ram_mb, expiry,
+                    banned, warned_24h, expired_notified, files_json,
+                    wallet_balance, referred_by, referral_count,
+                    referral_bonus_given, paid_ref_bonus_given, free_trial_used
+                )
+                VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, '[]', ?, ?, 0, ?, 0, 0)
                 """,
-                (user_id, uname, plan, limit_val, ram_val, expiry_val),
+                (
+                    user_id,
+                    uname,
+                    plan,
+                    limit_val,
+                    ram_val,
+                    expiry_val,
+                    init_wallet,
+                    valid_ref,
+                    bonus_given_flag,
+                ),
             )
+            if valid_ref:
+                cur.execute(
+                    "UPDATE users SET referral_count = COALESCE(referral_count, 0) + 1 WHERE user_id = ?",
+                    (valid_ref,),
+                )
             conn.commit()
             cur.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
             row = cur.fetchone()
-        elif uname and uname != (row["username"] or ""):
-            cur.execute(
-                "UPDATE users SET username = ? WHERE user_id = ?",
-                (uname, user_id),
-            )
-            conn.commit()
-            cur.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
-            row = cur.fetchone()
+        else:
+            existing_ref = (row["referred_by"] or "").strip() if "referred_by" in row.keys() else ""
+            already_got_bonus = bool(row["referral_bonus_given"]) if "referral_bonus_given" in row.keys() else False
+            updated = False
+
+            if uname and uname != (row["username"] or ""):
+                cur.execute(
+                    "UPDATE users SET username = ? WHERE user_id = ?",
+                    (uname, user_id),
+                )
+                updated = True
+
+            if not existing_ref and not already_got_bonus and ref_candidate and not admin_flag:
+                cur.execute("SELECT user_id FROM users WHERE user_id = ?", (ref_candidate,))
+                if cur.fetchone() is not None:
+                    cur.execute(
+                        """
+                        UPDATE users
+                        SET referred_by = ?,
+                            wallet_balance = COALESCE(wallet_balance, 0) + ?,
+                            referral_bonus_given = 1
+                        WHERE user_id = ?
+                        """,
+                        (ref_candidate, REFERRAL_START_BONUS, user_id),
+                    )
+                    cur.execute(
+                        "UPDATE users SET referral_count = COALESCE(referral_count, 0) + 1 WHERE user_id = ?",
+                        (ref_candidate,),
+                    )
+                    ref_bonus_to_send = REFERRAL_START_BONUS
+                    ref_owner_to_notify = ref_candidate
+                    updated = True
+
+            if updated:
+                conn.commit()
+                cur.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
+                row = cur.fetchone()
 
         conn.close()
-        return _row_to_user_dict(row)
+        user_dict = _row_to_user_dict(row)
+
+    if ref_bonus_to_send > 0:
+        try:
+            bot.send_message(
+                int(user_id),
+                f"🎁 রেফারেল বোনাস হিসেবে আপনার ওয়ালেটে **{_format_bdt(ref_bonus_to_send)}** যোগ হয়েছে!",
+                parse_mode="Markdown",
+            )
+        except Exception:
+            pass
+        if ref_owner_to_notify:
+            try:
+                bot.send_message(
+                    int(ref_owner_to_notify),
+                    f"🎉 আপনার রেফারেল লিংক ব্যবহার করে নতুন একজন ইউজার (`{user_id}`) বটে জয়েন করেছেন!",
+                    parse_mode="Markdown",
+                )
+            except Exception:
+                pass
+
+    return user_dict
 
 
 def get_user_record(user_id_str):
@@ -305,7 +516,14 @@ def update_user_files(user_id_str, files_list):
 
 
 def apply_plan_to_user(
-    user_id_str, plan_name, file_limit, ram_mb, days, duration_seconds=None
+    user_id_str,
+    plan_name,
+    file_limit,
+    ram_mb,
+    days,
+    duration_seconds=None,
+    is_free_trial=False,
+    is_paid_purchase=False,
 ):
     uid = str(user_id_str)
     now = time.time()
@@ -314,6 +532,10 @@ def apply_plan_to_user(
         if duration_seconds is not None and float(duration_seconds) > 0
         else float(days) * 86400.0
     )
+
+    referrer_to_reward = ""
+    paid_bonus_amount = 0.0
+
     with db_lock:
         conn = get_conn()
         cur = conn.cursor()
@@ -323,12 +545,18 @@ def apply_plan_to_user(
         base_time = current_expiry if current_expiry > now else now
         new_expiry = base_time + dur_sec
         new_warned = 0 if (new_expiry - now) > WARN_BEFORE_SECONDS else 1
+        free_used_val = 1 if (is_free_trial or (row and row["free_trial_used"])) else 0
 
         if row is None:
             cur.execute(
                 """
-                INSERT INTO users (user_id, username, plan, file_limit, ram_mb, expiry, banned, warned_24h, expired_notified, files_json)
-                VALUES (?, '', ?, ?, ?, ?, 0, ?, 0, '[]')
+                INSERT INTO users (
+                    user_id, username, plan, file_limit, ram_mb, expiry,
+                    banned, warned_24h, expired_notified, files_json,
+                    wallet_balance, referred_by, referral_count,
+                    referral_bonus_given, paid_ref_bonus_given, free_trial_used
+                )
+                VALUES (?, '', ?, ?, ?, ?, 0, ?, 0, '[]', 0.0, '', 0, 0, 0, ?)
                 """,
                 (
                     uid,
@@ -337,13 +565,15 @@ def apply_plan_to_user(
                     int(ram_mb),
                     new_expiry,
                     new_warned,
+                    free_used_val,
                 ),
             )
         else:
             cur.execute(
                 """
                 UPDATE users
-                SET plan = ?, file_limit = ?, ram_mb = ?, expiry = ?, warned_24h = ?, expired_notified = 0
+                SET plan = ?, file_limit = ?, ram_mb = ?, expiry = ?,
+                    warned_24h = ?, expired_notified = 0, free_trial_used = ?
                 WHERE user_id = ?
                 """,
                 (
@@ -352,11 +582,44 @@ def apply_plan_to_user(
                     int(ram_mb),
                     new_expiry,
                     new_warned,
+                    free_used_val,
                     uid,
                 ),
             )
+
+        if is_paid_purchase:
+            cur.execute("SELECT * FROM users WHERE user_id = ?", (uid,))
+            u_after = cur.fetchone()
+            ref_by = (u_after["referred_by"] or "").strip() if u_after and "referred_by" in u_after.keys() else ""
+            already_paid_ref = bool(u_after["paid_ref_bonus_given"]) if u_after and "paid_ref_bonus_given" in u_after.keys() else False
+            if ref_by and not already_paid_ref and ref_by != uid:
+                cur.execute(
+                    """
+                    UPDATE users
+                    SET wallet_balance = COALESCE(wallet_balance, 0) + ?
+                    WHERE user_id = ?
+                    """,
+                    (REFERRAL_PAID_BONUS, ref_by),
+                )
+                cur.execute(
+                    "UPDATE users SET paid_ref_bonus_given = 1 WHERE user_id = ?",
+                    (uid,),
+                )
+                referrer_to_reward = ref_by
+                paid_bonus_amount = REFERRAL_PAID_BONUS
+
         conn.commit()
         conn.close()
+
+    if referrer_to_reward and paid_bonus_amount > 0:
+        try:
+            bot.send_message(
+                int(referrer_to_reward),
+                f"🎉 আপনার রেফার করা ইউজার (`{uid}`) পেইড প্ল্যান কিনেছেন! রেফারেল বোনাস হিসেবে আপনার ওয়ালেটে **{_format_bdt(paid_bonus_amount)}** যোগ হয়েছে।",
+                parse_mode="Markdown",
+            )
+        except Exception:
+            pass
 
 
 def extend_user_days(user_id_str, extra_days):
@@ -472,7 +735,7 @@ def parse_payment_proof(raw_text: str, has_photo: bool = False):
             False,
             "",
             "",
-            "❌ অনুগ্রহ করে Transaction ID, বিকাশ/নগদ নম্বরের শেষ ৩-৪টি ডিজিট অথবা টাকা পাঠানোর স্ক্রিনশট পাঠান।",
+            "❌ অনুগ্রহ করে Transaction ID, বিকাশ/নগদ/রকেট নম্বরের শেষ ৩-৪টি ডিজিট অথবা টাকা পাঠানোর স্ক্রিনশট পাঠান।",
         )
 
     digits_only = re.sub(r"\D", "", cleaned)
@@ -481,12 +744,12 @@ def parse_payment_proof(raw_text: str, has_photo: bool = False):
         return (
             True,
             cleaned,
-            f"বিকাশ/নগদ নম্বরের শেষ {len(cleaned)} ডিজিট",
+            f"নম্বরের শেষ {len(cleaned)} ডিজিট",
             "",
         )
 
     if re.fullmatch(r"01\d{9}", digits_only):
-        return True, digits_only[-4:], "বিকাশ/নগদ নম্বরের শেষ ৪ ডিজিট", ""
+        return True, digits_only[-4:], "নম্বরের শেষ ৪ ডিজিট", ""
 
     if len(cleaned) >= 5:
         return True, cleaned, "Transaction ID", ""
@@ -498,7 +761,7 @@ def parse_payment_proof(raw_text: str, has_photo: bool = False):
         False,
         "",
         "",
-        "❌ সঠিক Transaction ID (কমপক্ষে ৫ অক্ষর) অথবা বিকাশ/নগদ নম্বরের শেষ ৩-৪টি ডিজিট (যেমন: `4829`) দিন।",
+        "❌ সঠিক Transaction ID (কমপক্ষে ৫ অক্ষর) অথবা নম্বরের শেষ ৩-৪টি ডিজিট (যেমন: `4829`) দিন।",
     )
 
 
@@ -508,6 +771,7 @@ def main_menu(message):
         types.KeyboardButton("📤 ফাইল আপলোড করুন"),
         types.KeyboardButton("📂 আমার ফাইলসমূহ"),
         types.KeyboardButton("💎 প্ল্যান কিনুন"),
+        types.KeyboardButton("🎁 রেফারেল"),
         types.KeyboardButton("👤 প্রোফাইল"),
         types.KeyboardButton("📊 সার্ভার স্ট্যাটাস"),
         types.KeyboardButton("📞 অ্যাডমিন সাপোর্ট"),
@@ -598,7 +862,6 @@ def expiry_monitor_loop():
                 expired_notified = bool(row["expired_notified"])
                 plan_name = row["plan"] or "Free"
 
-                # ১. মেয়াদ শেষ হয়ে গেলে
                 if expiry > 0 and now >= expiry:
                     stopped_files = stop_user_bots(uid)
                     if not expired_notified:
@@ -627,7 +890,6 @@ def expiry_monitor_loop():
                         except Exception:
                             pass
 
-                # ২. ২৪ ঘণ্টার কম সময় বাকি থাকলে সতর্কবার্তা
                 elif (
                     expiry > now
                     and (expiry - now) <= WARN_BEFORE_SECONDS
@@ -676,6 +938,27 @@ def send_welcome(message):
     )
 
 
+@bot.message_handler(func=lambda m: m.text == "🎁 রেফারেল")
+def referral_info(message):
+    if check_banned(message):
+        return
+    user_id = str(message.from_user.id)
+    user = ensure_user(message)
+    bot_uname = get_bot_username()
+    ref_link = f"https://t.me/{bot_uname}?start=ref_{user_id}"
+
+    text = (
+        f"🎁 **রেফারেল ও ওয়ালেট সিস্টেম**\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"• যাকে রেফার করবেন, তিনি বটে `/start` করলে ওয়ালেটে সঙ্গে সঙ্গে **{_format_bdt(REFERRAL_START_BONUS)}** পাবেন।\n"
+        f"• রেফার করা ব্যক্তি পেইড প্ল্যান কিনলে আপনি পাবেন **{_format_bdt(REFERRAL_PAID_BONUS)}** বোনাস!\n\n"
+        f"👥 মোট রেফার: **{user.get('referral_count', 0)} জন**\n"
+        f"💰 বর্তমান ওয়ালেট ব্যালেন্স: **{_format_bdt(user.get('wallet_balance', 0.0))}**\n\n"
+        f"🔗 **আপনার রেফারেল লিংক:**\n`{ref_link}`"
+    )
+    bot.send_message(message.chat.id, text, parse_mode="Markdown")
+
+
 @bot.message_handler(func=lambda m: m.text == "👤 প্রোফাইল")
 def profile(message):
     if check_banned(message):
@@ -700,6 +983,8 @@ def profile(message):
         f"📦 প্ল্যান: **{user.get('plan', 'Free')}**\n"
         f"📊 স্ট্যাটাস: {status}\n"
         f"⏳ মেয়াদ: **{expiry_txt}**\n"
+        f"💰 ওয়ালেট ব্যালেন্স: **{_format_bdt(user.get('wallet_balance', 0.0))}**\n"
+        f"👥 মোট রেফার: **{user.get('referral_count', 0)} জন**\n"
         f"📁 ফাইল লিমিট: {len(user.get('files', []))} / {user.get('limit', 0)} টি\n"
         f"💾 RAM লিমিট: {user.get('ram_mb', 128)} MB"
     )
@@ -1012,6 +1297,7 @@ def _format_price_bdt(price):
 def view_plans(message):
     if check_banned(message):
         return
+    ensure_user(message)
     plans = get_all_plans()
     if not plans:
         bot.send_message(
@@ -1019,18 +1305,30 @@ def view_plans(message):
         )
         return
 
+    ordered_keys = ["free_1h", "month_1", "month_2", "month_3"] + [
+        k for k in plans.keys() if k not in {"free_1h", "month_1", "month_2", "month_3"}
+    ]
+
     markup = types.InlineKeyboardMarkup(row_width=1)
-    for key, plan in plans.items():
+    lines = ["💎 **হোস্টিং প্যাকেজসমূহ:**"]
+    for key in ordered_keys:
+        if key not in plans:
+            continue
+        plan = plans[key]
         price_txt = _format_price_bdt(plan["price"])
+        lines.append(
+            f"• **{plan['name']}** — {price_txt} | {plan['limit']} বট | মেয়াদ: **{plan['duration_label']}**"
+        )
         markup.add(
             types.InlineKeyboardButton(
-                f"{plan['name']} - {price_txt} ({plan['limit']} বট / {plan['duration_label']})",
+                f"📌 {plan['name']} ({plan['duration_label']}) - {price_txt}",
                 callback_data=f"buy|{key}",
             )
         )
+
     bot.send_message(
         message.chat.id,
-        "💎 **হোস্টিং প্যাকেজসমূহ:**\nএকটি প্ল্যান বেছে নিন:",
+        "\n".join(lines) + "\n\nনিচে থেকে একটি প্ল্যান বেছে নিন:",
         parse_mode="Markdown",
         reply_markup=markup,
     )
@@ -1045,8 +1343,25 @@ def buy_plan(call):
         bot.answer_callback_query(call.id, "প্ল্যানটি পাওয়া যায়নি।")
         return
 
+    uid = str(call.from_user.id)
+    user_rec = get_user_record(uid)
+
     if float(plan["price"]) <= 0:
-        uid = str(call.from_user.id)
+        if (
+            not is_admin_id(call.from_user.id, call.from_user.username or "")
+            and user_rec
+            and user_rec.get("free_trial_used")
+        ):
+            bot.answer_callback_query(
+                call.id, "ফ্রি প্ল্যান শুধু একবারই নেওয়া যায়!", show_alert=True
+            )
+            bot.send_message(
+                call.message.chat.id,
+                "❌ আপনি ইতিমধ্যে একবার **ফ্রি প্ল্যান** ব্যবহার করেছেন। ফ্রি প্ল্যান শুধু একবারই নেওয়া যাবে।",
+                parse_mode="Markdown",
+            )
+            return
+
         apply_plan_to_user(
             uid,
             plan["name"],
@@ -1054,27 +1369,123 @@ def buy_plan(call):
             plan["ram_mb"],
             plan["days"],
             duration_seconds=plan["duration_seconds"],
+            is_free_trial=True,
+            is_paid_purchase=False,
         )
         bot.answer_callback_query(call.id, "ফ্রি প্ল্যান চালু হয়েছে!")
         bot.send_message(
             call.message.chat.id,
             f"🎁 **{plan['name']}** অ্যাক্টিভ করা হয়েছে!\n"
-            f"⏳ মেয়াদ: **{plan['duration_label']}** | 🤖 বট লিমিট: **{plan['limit']}**",
+            f"⏳ মেয়াদ: **{plan['duration_label']}** | 🤖 বট লিমিট: **{plan['limit']}**\n"
+            f"ℹ️ নোট: ফ্রি প্ল্যান শুধু একবারই নেওয়া যাবে।",
             parse_mode="Markdown",
         )
         return
 
     price_txt = _format_price_bdt(plan["price"])
+    wallet_bal = float(user_rec.get("wallet_balance", 0.0)) if user_rec else 0.0
+
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.add(
+        types.InlineKeyboardButton("📲 বিকাশ", callback_data=f"paymethod|{plan_key}|bkash"),
+        types.InlineKeyboardButton("📲 নগদ", callback_data=f"paymethod|{plan_key}|nagad"),
+        types.InlineKeyboardButton("📲 রকেট", callback_data=f"paymethod|{plan_key}|rocket"),
+        types.InlineKeyboardButton(
+            f"👛 ওয়ালেট ({_format_bdt(wallet_bal)})",
+            callback_data=f"paymethod|{plan_key}|wallet",
+        ),
+    )
+
     text = (
-        f"💳 **প্ল্যান: {plan['name']}**\n"
-        f"💰 মূল্য: **{price_txt}** | 🤖 লিমিট: **{plan['limit']} বট** | ⏳ মেয়াদ: **{plan['duration_label']}**\n\n"
-        f"{PAYMENT_INFO}"
+        f"📦 **প্ল্যান: {plan['name']}**\n"
+        f"⏳ মেয়াদ: **{plan['duration_label']}**\n"
+        f"💰 মূল্য: **{price_txt}** | 🤖 লিমিট: **{plan['limit']} বট**\n"
+        f"👛 আপনার ওয়ালেট ব্যালেন্স: **{_format_bdt(wallet_bal)}**\n\n"
+        f"প্ল্যানটি কী দিয়ে কিনতে চান তা নিচ থেকে বেছে নিন:"
+    )
+    bot.send_message(
+        call.message.chat.id, text, parse_mode="Markdown", reply_markup=markup
+    )
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("paymethod|"))
+def select_payment_method(call):
+    _, plan_key, method_key = call.data.split("|", 2)
+    plans = get_all_plans()
+    plan = plans.get(plan_key)
+    if not plan:
+        bot.answer_callback_query(call.id, "প্ল্যানটি পাওয়া যায়নি।")
+        return
+
+    method_label = PAYMENT_METHODS.get(method_key, method_key)
+    uid = str(call.from_user.id)
+    price_val = float(plan["price"])
+
+    if method_key == "wallet":
+        with db_lock:
+            conn = get_conn()
+            cur = conn.cursor()
+            cur.execute("SELECT wallet_balance FROM users WHERE user_id = ?", (uid,))
+            urow = cur.fetchone()
+            bal = float(urow["wallet_balance"] or 0.0) if urow else 0.0
+            if bal < price_val:
+                conn.close()
+                bot.answer_callback_query(
+                    call.id, "ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই!", show_alert=True
+                )
+                bot.send_message(
+                    call.message.chat.id,
+                    f"❌ আপনার ওয়ালেটে পর্যাপ্ত ব্যালেন্স নেই!\n"
+                    f"প্রয়োজন: **{_format_bdt(price_val)}** | আপনার ব্যালেন্স: **{_format_bdt(bal)}**",
+                    parse_mode="Markdown",
+                )
+                return
+
+            cur.execute(
+                """
+                UPDATE users
+                SET wallet_balance = wallet_balance - ?
+                WHERE user_id = ?
+                """,
+                (price_val, uid),
+            )
+            conn.commit()
+            conn.close()
+
+        apply_plan_to_user(
+            uid,
+            plan["name"],
+            plan["limit"],
+            plan["ram_mb"],
+            plan["days"],
+            duration_seconds=plan["duration_seconds"],
+            is_free_trial=False,
+            is_paid_purchase=True,
+        )
+        bot.answer_callback_query(call.id, "ওয়ালেট থেকে প্ল্যান চালু হয়েছে!")
+        bot.send_message(
+            call.message.chat.id,
+            f"✅ ওয়ালেট থেকে **{_format_bdt(price_val)}** কেটে নেওয়া হয়েছে এবং **{plan['name']}** ({plan['duration_label']}) চালু করা হয়েছে!",
+            parse_mode="Markdown",
+        )
+        return
+
+    pay_nums = get_payment_numbers()
+    selected_num = pay_nums.get(method_key, "01XXXXXXXXX")
+    price_txt = _format_price_bdt(price_val)
+    text = (
+        f"💳 **পেমেন্ট মাধ্যম: {method_label}**\n"
+        f"📞 নম্বর (Send Money / Personal): `{selected_num}`\n"
+        f"📦 প্ল্যান: **{plan['name']}** ({plan['duration_label']})\n"
+        f"💰 মূল্য: **{price_txt}** | 🤖 লিমিট: **{plan['limit']} বট**\n\n"
+        "পেমেন্ট করার পর **Transaction ID** অথবা **যে নম্বর থেকে টাকা পাঠিয়েছেন তার শেষ ৩-৪টি ডিজিট** পাঠান (যেমন: `4829` অথবা `TXN987654`)।\n"
+        "📸 চাইলে **টাকা পাঠানোর স্ক্রিনশট** (ক্যাপশনে নম্বর/TxID সহ বা স্ক্রিনশট একাই) পাঠাতে পারেন।"
     )
     msg = bot.send_message(call.message.chat.id, text, parse_mode="Markdown")
-    bot.register_next_step_handler(msg, submit_txid, plan_key)
+    bot.register_next_step_handler(msg, submit_txid, plan_key, method_key)
 
 
-def submit_txid(message, plan_key):
+def submit_txid(message, plan_key, payment_method="bkash"):
     if check_banned(message):
         return
 
@@ -1109,8 +1520,8 @@ def submit_txid(message, plan_key):
         req_id = f"{user_id}_{int(time.time())}"
         cur.execute(
             """
-            INSERT INTO pending_payments (req_id, user_id, username, plan_key, txid, proof_type, photo_file_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO pending_payments (req_id, user_id, username, plan_key, txid, proof_type, photo_file_id, payment_method)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 req_id,
@@ -1120,14 +1531,16 @@ def submit_txid(message, plan_key):
                 proof_value,
                 proof_type,
                 photo_file_id,
+                payment_method,
             ),
         )
         conn.commit()
         conn.close()
 
+    method_label = PAYMENT_METHODS.get(payment_method, payment_method)
     bot.send_message(
         message.chat.id,
-        f"✅ আপনার পেমেন্ট রিকোয়েস্ট (**{proof_type}:** `{proof_value}`) অ্যাডমিনের কাছে পাঠানো হয়েছে। অনুমোদন পেলে প্ল্যান চালু হবে।",
+        f"✅ আপনার পেমেন্ট রিকোয়েস্ট (**{method_label} | {proof_type}:** `{proof_value}`) অ্যাডমিনের কাছে পাঠানো হয়েছে। অনুমোদন পেলে প্ল্যান চালু হবে।",
         parse_mode="Markdown",
     )
 
@@ -1137,6 +1550,7 @@ def submit_txid(message, plan_key):
         f"🔔 **নতুন পেমেন্ট রিকোয়েস্ট**\n"
         f"👤 ইউজার: `{user_id}` (@{message.from_user.username or 'N/A'})\n"
         f"📦 প্ল্যান: **{plan.get('name', plan_key)}**\n"
+        f"💳 মাধ্যম: **{method_label}**\n"
         f"🧾 ধরন: **{proof_type}**\n"
         f"🔢 তথ্য: `{proof_value}`"
         + ("\n📸 স্ক্রিনশট: সংযুক্ত আছে" if photo_file_id else "")
@@ -1179,6 +1593,9 @@ def handle_payment_approval(call):
         return
 
     action, req_id = call.data.split("|", 1)
+    referrer_to_reward = ""
+    paid_bonus_amount = 0.0
+
     with db_lock:
         conn = get_conn()
         cur = conn.cursor()
@@ -1218,7 +1635,7 @@ def handle_payment_approval(call):
                 dur_sec = float(plan_row["days"] or 0) * 86400.0
 
             now = time.time()
-            cur.execute("SELECT expiry FROM users WHERE user_id = ?", (uid,))
+            cur.execute("SELECT * FROM users WHERE user_id = ?", (uid,))
             urow = cur.fetchone()
             base_time = (
                 float(urow["expiry"])
@@ -1260,9 +1677,40 @@ def handle_payment_approval(call):
                     ),
                 )
 
+            if float(plan_row["price"] or 0) > 0:
+                cur.execute("SELECT * FROM users WHERE user_id = ?", (uid,))
+                u_after = cur.fetchone()
+                ref_by = (u_after["referred_by"] or "").strip() if u_after and "referred_by" in u_after.keys() else ""
+                already_paid_ref = bool(u_after["paid_ref_bonus_given"]) if u_after and "paid_ref_bonus_given" in u_after.keys() else False
+                if ref_by and not already_paid_ref and ref_by != uid:
+                    cur.execute(
+                        """
+                        UPDATE users
+                        SET wallet_balance = COALESCE(wallet_balance, 0) + ?
+                        WHERE user_id = ?
+                        """,
+                        (REFERRAL_PAID_BONUS, ref_by),
+                    )
+                    cur.execute(
+                        "UPDATE users SET paid_ref_bonus_given = 1 WHERE user_id = ?",
+                        (uid,),
+                    )
+                    referrer_to_reward = ref_by
+                    paid_bonus_amount = REFERRAL_PAID_BONUS
+
             cur.execute("DELETE FROM pending_payments WHERE req_id = ?", (req_id,))
             conn.commit()
             conn.close()
+
+            if referrer_to_reward and paid_bonus_amount > 0:
+                try:
+                    bot.send_message(
+                        int(referrer_to_reward),
+                        f"🎉 আপনার রেফার করা ইউজার (`{uid}`) পেইড প্ল্যান কিনেছেন! রেফারেল বোনাস হিসেবে আপনার ওয়ালেটে **{_format_bdt(paid_bonus_amount)}** যোগ হয়েছে।",
+                        parse_mode="Markdown",
+                    )
+                except Exception:
+                    pass
 
             status_line = f"✅ Approved ({proof_type}): `{txid}` for `{uid}`"
             if call.message and call.message.photo:
@@ -1335,6 +1783,10 @@ def admin_panel(message):
             callback_data="admin_view_pending",
         ),
         types.InlineKeyboardButton(
+            "💳 পেমেন্ট নম্বর সেট করুন",
+            callback_data="admin_payment_numbers",
+        ),
+        types.InlineKeyboardButton(
             "🛑 সব ইউজার বট বন্ধ করুন", callback_data="admin_stop_all"
         ),
     )
@@ -1355,6 +1807,102 @@ def admin_panel(message):
     bot.send_message(
         message.chat.id, text, parse_mode="Markdown", reply_markup=markup
     )
+
+
+def _build_payment_numbers_menu():
+    nums = get_payment_numbers()
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(
+        types.InlineKeyboardButton(
+            f"📲 বিকাশ নম্বর পরিবর্তন ({nums['bkash']})",
+            callback_data="set_pay_num|bkash",
+        ),
+        types.InlineKeyboardButton(
+            f"📲 নগদ নম্বর পরিবর্তন ({nums['nagad']})",
+            callback_data="set_pay_num|nagad",
+        ),
+        types.InlineKeyboardButton(
+            f"📲 রকেট নম্বর পরিবর্তন ({nums['rocket']})",
+            callback_data="set_pay_num|rocket",
+        ),
+    )
+    text = (
+        "💳 **বর্তমান পেমেন্ট নম্বরসমূহ:**\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"• **বিকাশ (bKash):** `{nums['bkash']}`\n"
+        f"• **নগদ (Nagad):** `{nums['nagad']}`\n"
+        f"• **রকেট (Rocket):** `{nums['rocket']}`\n\n"
+        "যে নম্বরটি বসাতে বা পরিবর্তন করতে চান নিচ থেকে সেই বাটনে চাপুন:"
+    )
+    return text, markup
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data == "admin_payment_numbers"
+)
+def admin_payment_numbers_callback(call):
+    if not is_admin(call):
+        bot.answer_callback_query(
+            call.id, "শুধুমাত্র অ্যাডমিন এই বাটন ব্যবহার করতে পারবেন।", show_alert=True
+        )
+        return
+    bot.answer_callback_query(call.id)
+    text, markup = _build_payment_numbers_menu()
+    bot.send_message(
+        call.message.chat.id, text, parse_mode="Markdown", reply_markup=markup
+    )
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data.startswith("set_pay_num|")
+)
+def set_payment_number_prompt(call):
+    if not is_admin(call):
+        bot.answer_callback_query(
+            call.id, "শুধুমাত্র অ্যাডমিন নম্বর পরিবর্তন করতে পারবেন।", show_alert=True
+        )
+        return
+
+    method_key = call.data.split("|", 1)[1]
+    if method_key not in {"bkash", "nagad", "rocket"}:
+        bot.answer_callback_query(call.id, "সঠিক মাধ্যম পাওয়া যায়নি।")
+        return
+
+    method_label = PAYMENT_METHODS.get(method_key, method_key)
+    current_num = get_payment_numbers().get(method_key, "")
+    bot.answer_callback_query(call.id)
+    msg = bot.send_message(
+        call.message.chat.id,
+        f"📲 **{method_label}**-এর নতুন নম্বরটি লিখুন (বর্তমান: `{current_num}`):",
+        parse_mode="Markdown",
+    )
+    bot.register_next_step_handler(msg, save_payment_number_step, method_key)
+
+
+def save_payment_number_step(message, method_key):
+    if not is_admin(message):
+        return
+    new_num = (message.text or "").strip()
+    if not new_num:
+        bot.send_message(
+            message.chat.id, "❌ খালি নম্বর গ্রহণযোগ্য নয়। আবার চেষ্টা করুন।"
+        )
+        return
+
+    ok = set_payment_number(method_key, new_num)
+    method_label = PAYMENT_METHODS.get(method_key, method_key)
+    if ok:
+        text, markup = _build_payment_numbers_menu()
+        bot.send_message(
+            message.chat.id,
+            f"✅ **{method_label}** নম্বর আপডেট হয়ে `{new_num}` সেট হয়েছে!",
+            parse_mode="Markdown",
+        )
+        bot.send_message(
+            message.chat.id, text, parse_mode="Markdown", reply_markup=markup
+        )
+    else:
+        bot.send_message(message.chat.id, "❌ নম্বর সেভ করা যায়নি।")
 
 
 @bot.callback_query_handler(
@@ -1389,12 +1937,15 @@ def admin_view_pending_payments(call):
         proof_type = req.get("proof_type") or "Payment Proof"
         txid = req["txid"]
         photo_file_id = req.get("photo_file_id") or ""
+        pm_key = req.get("payment_method") if "payment_method" in req else "bkash"
+        pm_label = PAYMENT_METHODS.get(pm_key, pm_key or "bKash")
 
         msg_txt = (
             f"⏳ **পেন্ডিং পেমেন্ট রিকোয়েস্ট**\n"
             f"🆔 Request ID: `{req_id}`\n"
             f"👤 ইউজার: `{uid}` (@{uname})\n"
             f"📦 প্ল্যান: **{plan_name}**\n"
+            f"💳 মাধ্যম: **{pm_label}**\n"
             f"🧾 ধরন: **{proof_type}**\n"
             f"🔢 তথ্য: `{txid}`"
         )
