@@ -94,9 +94,9 @@ BOT_USERNAME_CACHE = None
 DEFAULT_PLANS_DATA = [
     # (plan_key, name, price, file_limit, ram_mb, days, duration_seconds, duration_label)
     ("free_1h", "ফ্রি ট্রায়াল", 0.0, 1, 128, 1, 3600, "১ ঘণ্টা"),
-    ("month_1", "১ মাস প্ল্যান", 250.0, 2, 256, 30, 30 * 86400, "৩০ দিন (১ মাস)"),
-    ("month_2", "২ মাস প্ল্যান", 450.0, 4, 256, 60, 60 * 86400, "৬০ দিন (২ মাস)"),
-    ("month_3", "৩ মাস প্ল্যান", 600.0, 5, 512, 90, 90 * 86400, "৯০ দিন (৩ মাস)"),
+    ("month_1", "১ মাস প্ল্যান", 250.0, 1, 256, 30, 30 * 86400, "৩০ দিন (১ মাস)"),
+    ("month_2", "২ মাস প্ল্যান", 450.0, 1, 256, 60, 60 * 86400, "৬০ দিন (২ মাস)"),
+    ("month_3", "৩ মাস প্ল্যান", 600.0, 1, 512, 90, 90 * 86400, "৯০ দিন (৩ মাস)"),
 ]
 
 PAYMENT_METHODS = {
@@ -274,6 +274,15 @@ def init_db():
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             DEFAULT_PLANS_DATA,
+        )
+
+        # ১, ২ ও ৩ মাস প্ল্যানের ডিফল্ট লিমিট ১টি করে নিশ্চিত করা
+        cur.execute(
+            """
+            UPDATE plans
+            SET file_limit = 1
+            WHERE plan_key IN ('month_1', 'month_2', 'month_3')
+            """
         )
 
         conn.commit()
@@ -552,6 +561,10 @@ def apply_plan_to_user(
                 ),
             )
         else:
+            prev_limit = int(row["file_limit"] or 0)
+            prev_ram = int(row["ram_mb"] or 128)
+            new_limit = prev_limit + int(file_limit)
+            new_ram = max(prev_ram, int(ram_mb))
             cur.execute(
                 """
                 UPDATE users
@@ -561,8 +574,8 @@ def apply_plan_to_user(
                 """,
                 (
                     plan_name,
-                    int(file_limit),
-                    int(ram_mb),
+                    new_limit,
+                    new_ram,
                     new_expiry,
                     new_warned,
                     free_used_val,
@@ -1021,7 +1034,7 @@ def ask_for_file(message):
         if len(user.get("files", [])) >= user.get("limit", 0):
             bot.send_message(
                 message.chat.id,
-                "⚠️ আপনার ফাইল লিমিট পূর্ণ হয়ে গেছে! পুরোনো ফাইল ডিলিট করুন বা প্ল্যান আপগ্রেড করুন।",
+                "⚠️ আপনার বট/ফাইল লিমিট পূর্ণ হয়ে গেছে! আরও বট চালাতে হলে নতুন প্ল্যান কিনুন।",
             )
             return
 
@@ -1621,6 +1634,8 @@ def handle_payment_approval(call):
             )
             new_expiry = base_time + dur_sec
             new_warned = 0 if (new_expiry - now) > WARN_BEFORE_SECONDS else 1
+            added_limit = int(plan_row["file_limit"] or 1)
+            added_ram = int(plan_row["ram_mb"] or 256)
 
             if urow is None:
                 cur.execute(
@@ -1631,13 +1646,15 @@ def handle_payment_approval(call):
                     (
                         uid,
                         plan_row["name"],
-                        int(plan_row["file_limit"]),
-                        int(plan_row["ram_mb"]),
+                        added_limit,
+                        added_ram,
                         new_expiry,
                         new_warned,
                     ),
                 )
             else:
+                new_limit = int(urow["file_limit"] or 0) + added_limit
+                new_ram = max(int(urow["ram_mb"] or 128), added_ram)
                 cur.execute(
                     """
                     UPDATE users
@@ -1646,8 +1663,8 @@ def handle_payment_approval(call):
                     """,
                     (
                         plan_row["name"],
-                        int(plan_row["file_limit"]),
-                        int(plan_row["ram_mb"]),
+                        new_limit,
+                        new_ram,
                         new_expiry,
                         new_warned,
                         uid,
