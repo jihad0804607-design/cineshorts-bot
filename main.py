@@ -49,8 +49,8 @@ if not ADMIN_IDS:
 ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "@Jihadvai607").strip()
 
 # রেফারেল ও ওয়ালেট কনফিগারেশন
-REFERRAL_START_BONUS = float(os.environ.get("REFERRAL_START_BONUS", "10.0"))
-REFERRAL_PAID_BONUS = float(os.environ.get("REFERRAL_PAID_BONUS", "20.0"))
+REFERRAL_START_BONUS = 0.0
+REFERRAL_PAID_BONUS = float(os.environ.get("REFERRAL_PAID_BONUS", "10.0"))
 
 # পারসিস্টেন্ট ডিস্ক থাকলে (যেমন: /var/data) STORAGE_DIR ও DB_PATH সেখানে দিলে রিস্টার্টে ডেটা সুরক্ষিত থাকে
 BASE_STORAGE_DIR = os.environ.get("STORAGE_DIR", ".").strip() or "."
@@ -373,7 +373,6 @@ def ensure_user(message):
     admin_flag = is_admin(message)
     ref_candidate = _extract_referrer_id(message, user_id)
 
-    ref_bonus_to_send = 0.0
     ref_owner_to_notify = ""
 
     with db_lock:
@@ -395,9 +394,6 @@ def ensure_user(message):
                 cur.execute("SELECT user_id FROM users WHERE user_id = ?", (ref_candidate,))
                 if cur.fetchone() is not None:
                     valid_ref = ref_candidate
-                    init_wallet = REFERRAL_START_BONUS
-                    bonus_given_flag = 1
-                    ref_bonus_to_send = REFERRAL_START_BONUS
                     ref_owner_to_notify = valid_ref
 
             cur.execute(
@@ -432,7 +428,6 @@ def ensure_user(message):
             row = cur.fetchone()
         else:
             existing_ref = (row["referred_by"] or "").strip() if "referred_by" in row.keys() else ""
-            already_got_bonus = bool(row["referral_bonus_given"]) if "referral_bonus_given" in row.keys() else False
             updated = False
 
             if uname and uname != (row["username"] or ""):
@@ -442,24 +437,21 @@ def ensure_user(message):
                 )
                 updated = True
 
-            if not existing_ref and not already_got_bonus and ref_candidate and not admin_flag:
+            if not existing_ref and ref_candidate and not admin_flag:
                 cur.execute("SELECT user_id FROM users WHERE user_id = ?", (ref_candidate,))
                 if cur.fetchone() is not None:
                     cur.execute(
                         """
                         UPDATE users
-                        SET referred_by = ?,
-                            wallet_balance = COALESCE(wallet_balance, 0) + ?,
-                            referral_bonus_given = 1
+                        SET referred_by = ?
                         WHERE user_id = ?
                         """,
-                        (ref_candidate, REFERRAL_START_BONUS, user_id),
+                        (ref_candidate, user_id),
                     )
                     cur.execute(
                         "UPDATE users SET referral_count = COALESCE(referral_count, 0) + 1 WHERE user_id = ?",
                         (ref_candidate,),
                     )
-                    ref_bonus_to_send = REFERRAL_START_BONUS
                     ref_owner_to_notify = ref_candidate
                     updated = True
 
@@ -471,24 +463,15 @@ def ensure_user(message):
         conn.close()
         user_dict = _row_to_user_dict(row)
 
-    if ref_bonus_to_send > 0:
+    if ref_owner_to_notify:
         try:
             bot.send_message(
-                int(user_id),
-                f"🎁 রেফারেল বোনাস হিসেবে আপনার ওয়ালেটে **{_format_bdt(ref_bonus_to_send)}** যোগ হয়েছে!",
+                int(ref_owner_to_notify),
+                f"🎉 আপনার রেফারেল লিংক ব্যবহার করে নতুন একজন ইউজার (`{user_id}`) বটে জয়েন করেছেন!",
                 parse_mode="Markdown",
             )
         except Exception:
             pass
-        if ref_owner_to_notify:
-            try:
-                bot.send_message(
-                    int(ref_owner_to_notify),
-                    f"🎉 আপনার রেফারেল লিংক ব্যবহার করে নতুন একজন ইউজার (`{user_id}`) বটে জয়েন করেছেন!",
-                    parse_mode="Markdown",
-                )
-            except Exception:
-                pass
 
     return user_dict
 
@@ -950,7 +933,7 @@ def referral_info(message):
     text = (
         f"🎁 **রেফারেল ও ওয়ালেট সিস্টেম**\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"• যাকে রেফার করবেন, তিনি বটে `/start` করলে ওয়ালেটে সঙ্গে সঙ্গে **{_format_bdt(REFERRAL_START_BONUS)}** পাবেন।\n"
+        f"• আপনার রেফারেল লিংক ব্যবহার করে কেউ জয়েন করলে নতুন ইউজার কোনো টাকা পাবেন না।\n"
         f"• রেফার করা ব্যক্তি পেইড প্ল্যান কিনলে আপনি পাবেন **{_format_bdt(REFERRAL_PAID_BONUS)}** বোনাস!\n\n"
         f"👥 মোট রেফার: **{user.get('referral_count', 0)} জন**\n"
         f"💰 বর্তমান ওয়ালেট ব্যালেন্স: **{_format_bdt(user.get('wallet_balance', 0.0))}**\n\n"
@@ -1382,7 +1365,6 @@ def buy_plan(call):
         )
         return
 
-    price_txt = _format_price_bdt(plan["price"])
     wallet_bal = float(user_rec.get("wallet_balance", 0.0)) if user_rec else 0.0
 
     markup = types.InlineKeyboardMarkup(row_width=2)
@@ -1396,15 +1378,10 @@ def buy_plan(call):
         ),
     )
 
-    text = (
-        f"📦 **প্ল্যান: {plan['name']}**\n"
-        f"⏳ মেয়াদ: **{plan['duration_label']}**\n"
-        f"💰 মূল্য: **{price_txt}** | 🤖 লিমিট: **{plan['limit']} বট**\n"
-        f"👛 আপনার ওয়ালেট ব্যালেন্স: **{_format_bdt(wallet_bal)}**\n\n"
-        f"প্ল্যানটি কী দিয়ে কিনতে চান তা নিচ থেকে বেছে নিন:"
-    )
     bot.send_message(
-        call.message.chat.id, text, parse_mode="Markdown", reply_markup=markup
+        call.message.chat.id,
+        "পেমেন্ট মাধ্যম নির্বাচন করুন:",
+        reply_markup=markup,
     )
 
 
@@ -1478,7 +1455,7 @@ def select_payment_method(call):
         f"📞 নম্বর (Send Money / Personal): `{selected_num}`\n"
         f"📦 প্ল্যান: **{plan['name']}** ({plan['duration_label']})\n"
         f"💰 মূল্য: **{price_txt}** | 🤖 লিমিট: **{plan['limit']} বট**\n\n"
-        "পেমেন্ট করার পর **Transaction ID** অথবা **যে নম্বর থেকে টাকা পাঠিয়েছেন তার শেষ ৩-৪টি ডিজিট** পাঠান (যেমন: `4829` অথবা `TXN987654`)।\n"
+        "পেমেন্ট করার পর **Transaction ID** অথবা **যে বিকাশ/নগদ/রকেট নম্বর থেকে টাকা পাঠিয়েছেন তার শেষ ৩-৪টি ডিজিট** পাঠান (যেমন: `4829` অথবা `TXN987654`)।\n"
         "📸 চাইলে **টাকা পাঠানোর স্ক্রিনশট** (ক্যাপশনে নম্বর/TxID সহ বা স্ক্রিনশট একাই) পাঠাতে পারেন।"
     )
     msg = bot.send_message(call.message.chat.id, text, parse_mode="Markdown")
