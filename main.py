@@ -208,6 +208,21 @@ def init_db():
         _ensure_column(cur, "users", "paid_ref_bonus_given", "INTEGER DEFAULT 0")
         _ensure_column(cur, "users", "free_trial_used", "INTEGER DEFAULT 0")
 
+        # প্রতিটি কেনা প্ল্যানের আলাদা স্লট ট্র্যাক করার টেবিল (আগের প্ল্যান/বট ও নতুন প্ল্যান/বট আলাদা রাখতে)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS user_plan_slots (
+                slot_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL,
+                plan_key TEXT NOT NULL,
+                plan_name TEXT NOT NULL,
+                file_limit INTEGER DEFAULT 1,
+                ram_mb INTEGER DEFAULT 256,
+                expiry REAL NOT NULL,
+                is_free INTEGER DEFAULT 0,
+                assigned_file TEXT DEFAULT ''
+            )
+            """)
+
         cur.execute("""
             CREATE TABLE IF NOT EXISTS plans (
                 plan_key TEXT PRIMARY KEY,
@@ -276,12 +291,12 @@ def init_db():
             DEFAULT_PLANS_DATA,
         )
 
-        # ১, ২ ও ৩ মাস প্ল্যানের ডিফল্ট লিমিট ১টি করে নিশ্চিত করা
+        # ১, ২ ও ৩ মাস প্ল্যানের লিমিট ১টি করে নিশ্চিত করা (প্রতিটি প্ল্যানে ১টি বট)
         cur.execute(
             """
             UPDATE plans
             SET file_limit = 1
-            WHERE plan_key IN ('month_1', 'month_2', 'month_3')
+            WHERE plan_key IN ('month_1', 'month_2', 'month_3', 'free_1h')
             """
         )
 
@@ -495,6 +510,24 @@ def get_user_record(user_id_str):
         return _row_to_user_dict(row) if row else None
 
 
+def get_active_plan_slots(user_id_str):
+    now = time.time()
+    with db_lock:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT * FROM user_plan_slots
+            WHERE user_id = ? AND expiry > ?
+            ORDER BY slot_id ASC
+            """,
+            (str(user_id_str), now),
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+        conn.close()
+    return rows
+
+
 def update_user_files(user_id_str, files_list):
     with db_lock:
         conn = get_conn()
@@ -516,6 +549,7 @@ def apply_plan_to_user(
     duration_seconds=None,
     is_free_trial=False,
     is_paid_purchase=False,
+    plan_key="custom",
 ):
     uid = str(user_id_str)
     now = time.time()
@@ -524,6 +558,9 @@ def apply_plan_to_user(
         if duration_seconds is not None and float(duration_seconds) > 0
         else float(days) * 86400.0
     )
+    # প্রতিটি প্ল্যান দিয়ে ১টি বট চালানোর নিয়ম নিশ্চিত করা
+    slot_bot_limit = 1 if plan_key in {"free_1h", "month_1", "month_2", "month_3"} else max(1, int(file_limit or 1))
+    new_slot_expiry = now + dur_sec
 
     referrer_to_reward = ""
     paid_bonus_amount = 0.0
@@ -534,9 +571,8 @@ def apply_plan_to_user(
         cur.execute("SELECT * FROM users WHERE user_id = ?", (uid,))
         row = cur.fetchone()
         current_expiry = float(row["expiry"] or 0) if row else 0.0
-        base_time = current_expiry if current_expiry > now else now
-        new_expiry = base_time + dur_sec
-        new_warned = 0 if (new_expiry - now) > WARN_BEFORE_SECONDS else 1
+        max_expiry = max(current_expiry, new_slot_expiry)
+        new_warned = 0 if (max_expiry - now) > WARN_BEFORE_SECONDS else 1
         free_used_val = 1 if (is_free_trial or (row and row["free_trial_used"])) else 0
 
         if row is None:
@@ -553,17 +589,21 @@ def apply_plan_to_user(
                 (
                     uid,
                     plan_name,
-                    int(file_limit),
+                    slot_bot_limit,
                     int(ram_mb),
-                    new_expiry,
+                    max_expiry,
                     new_warned,
                     free_used_val,
                 ),
             )
         else:
-            prev_limit = int(row["file_limit"] or 0)
+            cur.execute(
+                "SELECT COALESCE(SUM(file_limit), 0) AS total_lim FROM user_plan_slots WHERE user_id = ? AND expiry > ?",
+                (uid, now),
+            )
+            prev_active_slots_lim = int(cur.fetchone()["total_lim"] or 0)
             prev_ram = int(row["ram_mb"] or 128)
-            new_limit = prev_limit + int(file_limit)
+            new_limit = prev_active_slots_lim + slot_bot_limit
             new_ram = max(prev_ram, int(ram_mb))
             cur.execute(
                 """
@@ -576,12 +616,29 @@ def apply_plan_to_user(
                     plan_name,
                     new_limit,
                     new_ram,
-                    new_expiry,
+                    max_expiry,
                     new_warned,
                     free_used_val,
                     uid,
                 ),
             )
+
+        cur.execute(
+            """
+            INSERT INTO user_plan_slots
+                (user_id, plan_key, plan_name, file_limit, ram_mb, expiry, is_free, assigned_file)
+            VALUES (?, ?, ?, ?, ?, ?, ?, '')
+            """,
+            (
+                uid,
+                plan_key,
+                plan_name,
+                slot_bot_limit,
+                int(ram_mb),
+                new_slot_expiry,
+                1 if is_free_trial else 0,
+            ),
+        )
 
         if is_paid_purchase:
             cur.execute("SELECT * FROM users WHERE user_id = ?", (uid,))
@@ -641,6 +698,14 @@ def extend_user_days(user_id_str, extra_days):
             """,
             (new_expiry, new_warned, uid),
         )
+        cur.execute(
+            """
+            UPDATE user_plan_slots
+            SET expiry = expiry + ?
+            WHERE user_id = ? AND expiry > ?
+            """,
+            (float(extra_days) * 86400.0, uid, now),
+        )
         conn.commit()
         conn.close()
         return True
@@ -683,10 +748,11 @@ def get_all_plans():
             dur_label = row["duration_label"] or _format_duration_label(
                 dur_sec, days_val
             )
+            lim_val = 1 if row["plan_key"] in {"free_1h", "month_1", "month_2", "month_3"} else int(row["file_limit"])
             plans[row["plan_key"]] = {
                 "name": row["name"],
                 "price": float(row["price"]),
-                "limit": int(row["file_limit"]),
+                "limit": lim_val,
                 "ram_mb": int(row["ram_mb"]),
                 "days": days_val,
                 "duration_seconds": dur_sec,
@@ -836,7 +902,7 @@ def stop_user_bots(user_id_str):
 
 
 def expiry_monitor_loop():
-    """ব্যাকগ্রাউন্ডে ইউজারের প্ল্যানের মেয়াদ যাচাই করে, সতর্কবার্তা পাঠায় এবং মেয়াদ শেষ হলে বট বন্ধ করে।"""
+    """ব্যাকগ্রাউন্ডে ইউজারের প্ল্যান ও প্রতিটি প্ল্যান স্লটের মেয়াদ যাচাই করে, সতর্কবার্তা পাঠায় এবং মেয়াদ শেষ হলে বট বন্ধ করে।"""
     while True:
         try:
             now = time.time()
@@ -852,6 +918,28 @@ def expiry_monitor_loop():
                 uname = row["username"] or ""
                 if not uid.isdigit() or is_admin_id(int(uid), uname):
                     continue
+
+                # মেয়াদোত্তীর্ণ কোনো নির্দিষ্ট প্ল্যান স্লটের বট থাকলে তা বন্ধ করা
+                with db_lock:
+                    conn = get_conn()
+                    cur = conn.cursor()
+                    cur.execute(
+                        "SELECT * FROM user_plan_slots WHERE user_id = ? AND expiry <= ? AND assigned_file != ''",
+                        (uid, now),
+                    )
+                    expired_slots = [dict(r) for r in cur.fetchall()]
+                    conn.close()
+
+                for sl in expired_slots:
+                    fname = sl.get("assigned_file") or ""
+                    pkey = f"{uid}_{fname}"
+                    proc = running_processes.pop(pkey, None)
+                    if proc and proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=2)
+                        except Exception:
+                            proc.kill()
 
                 expiry = float(row["expiry"] or 0)
                 warned_24h = bool(row["warned_24h"])
@@ -961,28 +1049,43 @@ def profile(message):
         return
     user_id = str(message.from_user.id)
     user = ensure_user(message)
+    slots = get_active_plan_slots(user_id)
 
-    active = is_admin(message) or user.get("expiry", 0) > time.time()
+    active = is_admin(message) or len(slots) > 0 or user.get("expiry", 0) > time.time()
     status = "✅ অ্যাক্টিভ" if active else "❌ মেয়াদ শেষ / প্ল্যান নেই"
 
     if is_admin(message):
         expiry_txt = "আনলিমিটেড"
+    elif slots:
+        max_slot_exp = max(float(s.get("expiry", 0)) for s in slots)
+        expiry_txt = _format_remaining_time(max_slot_exp - time.time())
     elif user.get("expiry", 0) > time.time():
         expiry_txt = _format_remaining_time(user["expiry"] - time.time())
     else:
         expiry_txt = "নেই"
 
+    effective_limit = 9999 if is_admin(message) else len(slots)
+
+    slots_lines = ""
+    if slots:
+        slots_lines = "\n📦 **অ্যাক্টিভ প্ল্যান স্লটসমূহ:**\n"
+        for idx, s in enumerate(slots, 1):
+            rem_txt = _format_remaining_time(float(s["expiry"]) - time.time())
+            bot_txt = s.get("assigned_file") or "খালি স্লট (১টি বট)"
+            slots_lines += f"  {idx}. **{s['plan_name']}** — {rem_txt} | বট: `{bot_txt}`\n"
+
     text = (
         f"👤 **আপনার প্রোফাইল তথ্য**\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"🆔 ইউজার আইডি: `{user_id}`\n"
-        f"📦 প্ল্যান: **{user.get('plan', 'Free')}**\n"
+        f"📦 সর্বশেষ প্ল্যান: **{user.get('plan', 'Free')}**\n"
         f"📊 স্ট্যাটাস: {status}\n"
-        f"⏳ মেয়াদ: **{expiry_txt}**\n"
+        f"⏳ সর্বোচ্চ মেয়াদ: **{expiry_txt}**\n"
         f"💰 ওয়ালেট ব্যালেন্স: **{_format_bdt(user.get('wallet_balance', 0.0))}**\n"
         f"👥 মোট রেফার: **{user.get('referral_count', 0)} জন**\n"
-        f"📁 ফাইল লিমিট: {len(user.get('files', []))} / {user.get('limit', 0)} টি\n"
+        f"📁 ফাইল/বট লিমিট: {len(user.get('files', []))} / {effective_limit} টি\n"
         f"💾 RAM লিমিট: {user.get('ram_mb', 128)} MB"
+        f"{slots_lines}"
     )
     bot.send_message(message.chat.id, text, parse_mode="Markdown")
 
@@ -1020,21 +1123,26 @@ def server_status(message):
 def ask_for_file(message):
     if check_banned(message):
         return
+    user_id = str(message.from_user.id)
     user = ensure_user(message)
 
     if not is_admin(message):
-        if user.get("expiry", 0) < time.time():
-            stop_user_bots(str(message.from_user.id))
+        active_slots = get_active_plan_slots(user_id)
+        if not active_slots and user.get("expiry", 0) < time.time():
+            stop_user_bots(user_id)
             bot.send_message(
                 message.chat.id,
                 "❌ আপনার কোনো অ্যাক্টিভ প্ল্যান নেই বা মেয়াদ শেষ হয়ে গেছে! প্রথমে **'💎 প্ল্যান কিনুন'** থেকে একটি প্ল্যান নিন।",
                 parse_mode="Markdown",
             )
             return
-        if len(user.get("files", [])) >= user.get("limit", 0):
+
+        free_slots = [s for s in active_slots if not (s.get("assigned_file") or "").strip()]
+        if not free_slots:
             bot.send_message(
                 message.chat.id,
-                "⚠️ আপনার বট/ফাইল লিমিট পূর্ণ হয়ে গেছে! আরও বট চালাতে হলে নতুন প্ল্যান কিনুন।",
+                "⚠️ আপনার বর্তমান প্ল্যানের বট স্লট পূর্ণ হয়ে গেছে! প্রতিটি প্ল্যানে ১টি করে বট চালানো যায়। নতুন বট চালাতে **'💎 প্ল্যান কিনুন'** থেকে নতুন প্ল্যান কিনুন।",
+                parse_mode="Markdown",
             )
             return
 
@@ -1067,6 +1175,35 @@ def handle_uploaded_file(message):
         return
 
     user_id = str(message.from_user.id)
+    now = time.time()
+
+    if not is_admin(message):
+        with db_lock:
+            conn = get_conn()
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT * FROM user_plan_slots
+                WHERE user_id = ? AND expiry > ? AND (assigned_file IS NULL OR assigned_file = '')
+                ORDER BY slot_id ASC LIMIT 1
+                """,
+                (user_id, now),
+            )
+            free_slot = cur.fetchone()
+            if free_slot is None:
+                conn.close()
+                bot.send_message(
+                    message.chat.id,
+                    "⚠️ আপনার খালি বট স্লট নেই! নতুন বট চালাতে নতুন প্ল্যান কিনুন।",
+                )
+                return
+            cur.execute(
+                "UPDATE user_plan_slots SET assigned_file = ? WHERE slot_id = ?",
+                (file_name, free_slot["slot_id"]),
+            )
+            conn.commit()
+            conn.close()
+
     file_info = bot.get_file(message.document.file_id)
     downloaded_file = bot.download_file(file_info.file_path)
 
@@ -1224,16 +1361,29 @@ def file_control(call):
     file_path = os.path.join(UPLOAD_DIR, user_id, file_name)
 
     if action == "restart":
-        rec = get_user_record(user_id)
         if not is_admin_id(call.from_user.id, call.from_user.username or ""):
-            if not rec or float(rec.get("expiry", 0)) <= time.time():
-                stop_user_bots(user_id)
+            now = time.time()
+            with db_lock:
+                conn = get_conn()
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT 1 FROM user_plan_slots WHERE user_id = ? AND assigned_file = ? AND expiry > ?",
+                    (user_id, file_name, now),
+                )
+                has_valid_slot = cur.fetchone() is not None
+                conn.close()
+
+            if not has_valid_slot:
+                proc = running_processes.pop(process_key, None)
+                if proc and proc.poll() is None:
+                    proc.terminate()
                 bot.answer_callback_query(
-                    call.id, "প্ল্যানের মেয়াদ শেষ!", show_alert=True
+                    call.id, "এই বটের প্ল্যানের মেয়াদ শেষ!", show_alert=True
                 )
                 bot.send_message(
                     call.message.chat.id,
-                    "❌ আপনার প্ল্যানের মেয়াদ শেষ হয়ে গেছে। বট চালু করতে নতুন প্ল্যান নিন।",
+                    f"❌ `{file_name}` বটটির প্ল্যানের মেয়াদ শেষ হয়ে গেছে। চালু করতে নতুন প্ল্যান নিন।",
+                    parse_mode="Markdown",
                 )
                 return
         bot.answer_callback_query(call.id, "রিস্টার্ট হচ্ছে...")
@@ -1269,6 +1419,16 @@ def file_control(call):
         if os.path.exists(file_path):
             os.remove(file_path)
 
+        with db_lock:
+            conn = get_conn()
+            cur = conn.cursor()
+            cur.execute(
+                "UPDATE user_plan_slots SET assigned_file = '' WHERE user_id = ? AND assigned_file = ?",
+                (user_id, file_name),
+            )
+            conn.commit()
+            conn.close()
+
         rec = get_user_record(user_id)
         if rec:
             files_list = [x for x in rec.get("files", []) if x != file_name]
@@ -1301,33 +1461,77 @@ def view_plans(message):
         )
         return
 
-    ordered_keys = ["free_1h", "month_1", "month_2", "month_3"] + [
-        k for k in plans.keys() if k not in {"free_1h", "month_1", "month_2", "month_3"}
-    ]
-
-    markup = types.InlineKeyboardMarkup(row_width=1)
-    lines = ["💎 **হোস্টিং প্যাকেজসমূহ:**"]
-    for key in ordered_keys:
-        if key not in plans:
-            continue
-        plan = plans[key]
-        price_txt = _format_price_bdt(plan["price"])
-        lines.append(
-            f"• **{plan['name']}** — {price_txt} | {plan['limit']} বট | মেয়াদ: **{plan['duration_label']}**"
-        )
+    # প্রতিটি প্ল্যানকে আলাদা আলাদা ফরমেটে পাঠানো হচ্ছে: ফ্রি, ১ মাস, ২ মাস, ৩ মাস
+    if "free_1h" in plans:
+        p = plans["free_1h"]
+        markup = types.InlineKeyboardMarkup()
         markup.add(
             types.InlineKeyboardButton(
-                f"📌 {plan['name']} ({plan['duration_label']}) - {price_txt}",
-                callback_data=f"buy|{key}",
+                f"🆓 ফ্রি প্ল্যান নিন ({p['duration_label']})",
+                callback_data="buy|free_1h",
             )
         )
+        bot.send_message(
+            message.chat.id,
+            f"🆓 **ফ্রি ট্রায়াল ফরমেট (শুধুমাত্র একবার)**\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"• প্ল্যান: **{p['name']}**\n"
+            f"• বট লিমিট: **১টি বট**\n"
+            f"• মেয়াদ: **{p['duration_label']}**",
+            parse_mode="Markdown",
+            reply_markup=markup,
+        )
 
-    bot.send_message(
-        message.chat.id,
-        "\n".join(lines) + "\n\nনিচে থেকে একটি প্ল্যান বেছে নিন:",
-        parse_mode="Markdown",
-        reply_markup=markup,
-    )
+    monthly_order = [
+        ("month_1", "📅 **১ মাস প্ল্যান ফরমেট**"),
+        ("month_2", "📅 **২ মাস প্ল্যান ফরমেট**"),
+        ("month_3", "📅 **৩ মাস প্ল্যান ফরমেট**"),
+    ]
+    for key, header_txt in monthly_order:
+        if key in plans:
+            p = plans[key]
+            price_txt = _format_price_bdt(p["price"])
+            markup = types.InlineKeyboardMarkup()
+            markup.add(
+                types.InlineKeyboardButton(
+                    f"🛒 {p['name']} কিনুন ({price_txt})",
+                    callback_data=f"buy|{key}",
+                )
+            )
+            bot.send_message(
+                message.chat.id,
+                f"{header_txt}\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"• প্যাকেজ: **{p['name']}**\n"
+                f"• মূল্য: **{price_txt}**\n"
+                f"• বট লিমিট: **১টি বট**\n"
+                f"• মেয়াদ: **{p['duration_label']}**",
+                parse_mode="Markdown",
+                reply_markup=markup,
+            )
+
+    extra_keys = [
+        k for k in plans.keys() if k not in {"free_1h", "month_1", "month_2", "month_3"}
+    ]
+    for key in extra_keys:
+        p = plans[key]
+        price_txt = _format_price_bdt(p["price"])
+        markup = types.InlineKeyboardMarkup()
+        markup.add(
+            types.InlineKeyboardButton(
+                f"🛒 {p['name']} ({price_txt})", callback_data=f"buy|{key}"
+            )
+        )
+        bot.send_message(
+            message.chat.id,
+            f"📦 **{p['name']} ফরমেট**\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"• মূল্য: **{price_txt}**\n"
+            f"• বট লিমিট: **{p['limit']}টি বট**\n"
+            f"• মেয়াদ: **{p['duration_label']}**",
+            parse_mode="Markdown",
+            reply_markup=markup,
+        )
 
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("buy|"))
@@ -1342,7 +1546,7 @@ def buy_plan(call):
     uid = str(call.from_user.id)
     user_rec = get_user_record(uid)
 
-    if float(plan["price"]) <= 0:
+    if float(plan["price"]) <= 0 or plan_key == "free_1h":
         if (
             not is_admin_id(call.from_user.id, call.from_user.username or "")
             and user_rec
@@ -1361,18 +1565,19 @@ def buy_plan(call):
         apply_plan_to_user(
             uid,
             plan["name"],
-            plan["limit"],
+            1,
             plan["ram_mb"],
             plan["days"],
             duration_seconds=plan["duration_seconds"],
             is_free_trial=True,
             is_paid_purchase=False,
+            plan_key=plan_key,
         )
         bot.answer_callback_query(call.id, "ফ্রি প্ল্যান চালু হয়েছে!")
         bot.send_message(
             call.message.chat.id,
             f"🎁 **{plan['name']}** অ্যাক্টিভ করা হয়েছে!\n"
-            f"⏳ মেয়াদ: **{plan['duration_label']}** | 🤖 বট লিমিট: **{plan['limit']}**\n"
+            f"⏳ মেয়াদ: **{plan['duration_label']}** | 🤖 বট লিমিট: **১টি বট**\n"
             f"ℹ️ নোট: ফ্রি প্ল্যান শুধু একবারই নেওয়া যাবে।",
             parse_mode="Markdown",
         )
@@ -1386,7 +1591,7 @@ def buy_plan(call):
         types.InlineKeyboardButton("📲 নগদ", callback_data=f"paymethod|{plan_key}|nagad"),
         types.InlineKeyboardButton("📲 রকেট", callback_data=f"paymethod|{plan_key}|rocket"),
         types.InlineKeyboardButton(
-            f"👛 ওয়ালেট ({_format_bdt(wallet_bal)})",
+            f"💰 ওয়ালেট ({_format_bdt(wallet_bal)})",
             callback_data=f"paymethod|{plan_key}|wallet",
         ),
     )
@@ -1445,17 +1650,18 @@ def select_payment_method(call):
         apply_plan_to_user(
             uid,
             plan["name"],
-            plan["limit"],
+            1,
             plan["ram_mb"],
             plan["days"],
             duration_seconds=plan["duration_seconds"],
             is_free_trial=False,
             is_paid_purchase=True,
+            plan_key=plan_key,
         )
         bot.answer_callback_query(call.id, "ওয়ালেট থেকে প্ল্যান চালু হয়েছে!")
         bot.send_message(
             call.message.chat.id,
-            f"✅ ওয়ালেট থেকে **{_format_bdt(price_val)}** কেটে নেওয়া হয়েছে এবং **{plan['name']}** ({plan['duration_label']}) চালু করা হয়েছে!",
+            f"✅ ওয়ালেট থেকে **{_format_bdt(price_val)}** কেটে নেওয়া হয়েছে এবং **{plan['name']}** ({plan['duration_label']}) চালু করা হয়েছে! এই প্ল্যানে **১টি নতুন বট** চালাতে পারবেন।",
             parse_mode="Markdown",
         )
         return
@@ -1467,7 +1673,7 @@ def select_payment_method(call):
         f"💳 **পেমেন্ট মাধ্যম: {method_label}**\n"
         f"📞 নম্বর (Send Money / Personal): `{selected_num}`\n"
         f"📦 প্ল্যান: **{plan['name']}** ({plan['duration_label']})\n"
-        f"💰 মূল্য: **{price_txt}** | 🤖 লিমিট: **{plan['limit']} বট**\n\n"
+        f"💰 মূল্য: **{price_txt}** | 🤖 লিমিট: **১টি বট**\n\n"
         "পেমেন্ট করার পর **Transaction ID** অথবা **যে বিকাশ/নগদ/রকেট নম্বর থেকে টাকা পাঠিয়েছেন তার শেষ ৩-৪টি ডিজিট** পাঠান (যেমন: `4829` অথবা `TXN987654`)।\n"
         "📸 চাইলে **টাকা পাঠানোর স্ক্রিনশট** (ক্যাপশনে নম্বর/TxID সহ বা স্ক্রিনশট একাই) পাঠাতে পারেন।"
     )
@@ -1625,51 +1831,75 @@ def handle_payment_approval(call):
                 dur_sec = float(plan_row["days"] or 0) * 86400.0
 
             now = time.time()
+            new_slot_expiry = now + dur_sec
+            added_limit = 1 if plan_key in {"free_1h", "month_1", "month_2", "month_3"} else int(plan_row["file_limit"] or 1)
+            added_ram = int(plan_row["ram_mb"] or 256)
+
             cur.execute("SELECT * FROM users WHERE user_id = ?", (uid,))
             urow = cur.fetchone()
-            base_time = (
-                float(urow["expiry"])
-                if (urow and float(urow["expiry"] or 0) > now)
-                else now
-            )
-            new_expiry = base_time + dur_sec
-            new_warned = 0 if (new_expiry - now) > WARN_BEFORE_SECONDS else 1
-            added_limit = int(plan_row["file_limit"] or 1)
-            added_ram = int(plan_row["ram_mb"] or 256)
+            current_expiry = float(urow["expiry"] or 0) if urow else 0.0
+            max_expiry = max(current_expiry, new_slot_expiry)
+            new_warned = 0 if (max_expiry - now) > WARN_BEFORE_SECONDS else 1
+            is_free_flag = 1 if (float(plan_row["price"] or 0) <= 0 or plan_key == "free_1h") else 0
 
             if urow is None:
                 cur.execute(
                     """
-                    INSERT INTO users (user_id, username, plan, file_limit, ram_mb, expiry, banned, warned_24h, expired_notified, files_json)
-                    VALUES (?, '', ?, ?, ?, ?, 0, ?, 0, '[]')
+                    INSERT INTO users (user_id, username, plan, file_limit, ram_mb, expiry, banned, warned_24h, expired_notified, files_json, free_trial_used)
+                    VALUES (?, '', ?, ?, ?, ?, 0, ?, 0, '[]', ?)
                     """,
                     (
                         uid,
                         plan_row["name"],
                         added_limit,
                         added_ram,
-                        new_expiry,
+                        max_expiry,
                         new_warned,
+                        is_free_flag,
                     ),
                 )
             else:
-                new_limit = int(urow["file_limit"] or 0) + added_limit
+                cur.execute(
+                    "SELECT COALESCE(SUM(file_limit), 0) AS total_lim FROM user_plan_slots WHERE user_id = ? AND expiry > ?",
+                    (uid, now),
+                )
+                prev_slots_lim = int(cur.fetchone()["total_lim"] or 0)
+                new_limit = prev_slots_lim + added_limit
                 new_ram = max(int(urow["ram_mb"] or 128), added_ram)
                 cur.execute(
                     """
                     UPDATE users
-                    SET plan = ?, file_limit = ?, ram_mb = ?, expiry = ?, warned_24h = ?, expired_notified = 0
+                    SET plan = ?, file_limit = ?, ram_mb = ?, expiry = ?, warned_24h = ?, expired_notified = 0,
+                        free_trial_used = CASE WHEN ? = 1 THEN 1 ELSE COALESCE(free_trial_used, 0) END
                     WHERE user_id = ?
                     """,
                     (
                         plan_row["name"],
                         new_limit,
                         new_ram,
-                        new_expiry,
+                        max_expiry,
                         new_warned,
+                        is_free_flag,
                         uid,
                     ),
                 )
+
+            cur.execute(
+                """
+                INSERT INTO user_plan_slots
+                    (user_id, plan_key, plan_name, file_limit, ram_mb, expiry, is_free, assigned_file)
+                VALUES (?, ?, ?, ?, ?, ?, ?, '')
+                """,
+                (
+                    uid,
+                    plan_key,
+                    plan_row["name"],
+                    added_limit,
+                    added_ram,
+                    new_slot_expiry,
+                    is_free_flag,
+                ),
+            )
 
             if float(plan_row["price"] or 0) > 0:
                 cur.execute("SELECT * FROM users WHERE user_id = ?", (uid,))
@@ -1724,7 +1954,7 @@ def handle_payment_approval(call):
             try:
                 bot.send_message(
                     int(uid),
-                    f"🎉 আপনার **{plan_row['name']}** প্ল্যান অ্যাক্টিভ করা হয়েছে!",
+                    f"🎉 আপনার **{plan_row['name']}** প্ল্যান অ্যাক্টিভ করা হয়েছে! (নতুন ১টি বট চালানোর স্লট যুক্ত হয়েছে)",
                     parse_mode="Markdown",
                 )
             except Exception:
