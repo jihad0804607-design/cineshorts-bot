@@ -1,10 +1,12 @@
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import threading
 import time
+import urllib.request
 import telebot
 from flask import Flask
 from telebot import types
@@ -51,6 +53,18 @@ ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "@Jihadvai607").strip()
 # রেফারেল ও ওয়ালেট কনফিগারেশন
 REFERRAL_START_BONUS = 0.0
 REFERRAL_PAID_BONUS = float(os.environ.get("REFERRAL_PAID_BONUS", "10.0"))
+MIN_DEPOSIT_AMOUNT = 1.0  # সর্বনিম্ন ১ টাকা থেকে আনলিমিটেড
+
+# ফাইল আপলোড সাইজ লিমিট (MB) ও সাব-বট অটো-রিস্টার্ট সীমা
+MAX_FILE_SIZE_MB = float(os.environ.get("MAX_FILE_SIZE_MB", "5.0"))
+MAX_FILE_SIZE_BYTES = int(MAX_FILE_SIZE_MB * 1024 * 1024)
+MAX_AUTO_RESTARTS = int(os.environ.get("MAX_AUTO_RESTARTS", "5"))
+RESTART_WINDOW_SECONDS = int(os.environ.get("RESTART_WINDOW_SECONDS", "600"))
+
+# সেলফ-পিং ও অটো-রিকভারি কনফিগারেশন
+SELF_PING_INTERVAL = int(os.environ.get("SELF_PING_INTERVAL", "240"))  # প্রতি ৪ মিনিটে পিং
+SELF_PING_URL = os.environ.get("SELF_PING_URL", "").strip()
+AUTO_RESTART_BOTS = os.environ.get("AUTO_RESTART_BOTS", "1").strip() == "1"
 
 # পারসিস্টেন্ট ডিস্ক থাকলে (যেমন: /var/data) STORAGE_DIR ও DB_PATH সেখানে দিলে রিস্টার্টে ডেটা সুরক্ষিত থাকে
 BASE_STORAGE_DIR = os.environ.get("STORAGE_DIR", ".").strip() or "."
@@ -58,12 +72,14 @@ os.makedirs(BASE_STORAGE_DIR, exist_ok=True)
 
 UPLOAD_DIR = os.path.join(BASE_STORAGE_DIR, "hosted_bots")
 LOG_DIR = os.path.join(BASE_STORAGE_DIR, "bot_logs")
+BACKUP_DIR = os.path.join(BASE_STORAGE_DIR, "backups")
 DB_FILE = os.environ.get(
     "DB_PATH", os.path.join(BASE_STORAGE_DIR, "bot_hosting.db")
 ).strip()
 
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(LOG_DIR, exist_ok=True)
+os.makedirs(BACKUP_DIR, exist_ok=True)
 if os.path.dirname(DB_FILE):
     os.makedirs(os.path.dirname(DB_FILE), exist_ok=True)
 
@@ -89,6 +105,8 @@ PAYMENT_INFO = (
 bot = telebot.TeleBot(BOT_TOKEN)
 db_lock = threading.Lock()
 running_processes = {}
+restart_history = {}  # {process_key: [timestamp1, timestamp2, ...]}
+ram_warned_bots = set()
 BOT_USERNAME_CACHE = None
 
 DEFAULT_PLANS_DATA = [
@@ -258,7 +276,9 @@ def init_db():
                 txid TEXT NOT NULL,
                 proof_type TEXT DEFAULT 'Transaction ID',
                 photo_file_id TEXT DEFAULT '',
-                payment_method TEXT DEFAULT 'bkash'
+                payment_method TEXT DEFAULT 'bkash',
+                req_type TEXT DEFAULT 'plan',
+                deposit_amount REAL DEFAULT 0.0
             )
             """)
         _ensure_column(
@@ -266,6 +286,12 @@ def init_db():
         )
         _ensure_column(
             cur, "pending_payments", "payment_method", "TEXT DEFAULT 'bkash'"
+        )
+        _ensure_column(
+            cur, "pending_payments", "req_type", "TEXT DEFAULT 'plan'"
+        )
+        _ensure_column(
+            cur, "pending_payments", "deposit_amount", "REAL DEFAULT 0.0"
         )
 
         cur.execute("""
@@ -302,6 +328,107 @@ def init_db():
 
         conn.commit()
         conn.close()
+
+
+def cleanup_expired_slots_and_sync_limits():
+    """মেয়াদ শেষ হয়ে যাওয়া প্ল্যান স্লট ডাটাবেজ থেকে পরিষ্কার করে এবং ইউজারের স্লট-ভিত্তিক লিমিট সিঙ্ক করে।"""
+    now = time.time()
+    with db_lock:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute("DELETE FROM user_plan_slots WHERE expiry <= ?", (now,))
+        cur.execute("SELECT user_id FROM users")
+        user_ids = [str(r["user_id"]) for r in cur.fetchall()]
+        for uid in user_ids:
+            if uid.isdigit() and is_admin_id(int(uid)):
+                continue
+            cur.execute(
+                "SELECT COALESCE(SUM(file_limit), 0) AS cnt FROM user_plan_slots WHERE user_id = ? AND expiry > ?",
+                (uid, now),
+            )
+            active_lim = int(cur.fetchone()["cnt"] or 0)
+            cur.execute(
+                "UPDATE users SET file_limit = ? WHERE user_id = ?",
+                (active_lim, uid),
+            )
+        conn.commit()
+        conn.close()
+
+
+def create_system_backup():
+    """ডাটাবেজ ও বট ফাইলের ব্যাকআপ তৈরি করে ব্যাকআপ ফাইলের নাম ফেরত দেয়।"""
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    backup_sub = os.path.join(BACKUP_DIR, f"backup_{stamp}")
+    os.makedirs(backup_sub, exist_ok=True)
+
+    if os.path.exists(DB_FILE):
+        try:
+            src_conn = sqlite3.connect(DB_FILE)
+            dst_conn = sqlite3.connect(os.path.join(backup_sub, "bot_hosting.db"))
+            src_conn.backup(dst_conn)
+            dst_conn.close()
+            src_conn.close()
+        except Exception:
+            shutil.copy2(DB_FILE, os.path.join(backup_sub, "bot_hosting.db"))
+
+    if os.path.exists(UPLOAD_DIR):
+        try:
+            shutil.copytree(UPLOAD_DIR, os.path.join(backup_sub, "hosted_bots"), dirs_exist_ok=True)
+        except Exception:
+            pass
+
+    archive_base = os.path.join(BACKUP_DIR, f"backup_{stamp}")
+    archive_path = shutil.make_archive(archive_base, "zip", backup_sub)
+    shutil.rmtree(backup_sub, ignore_errors=True)
+    return os.path.basename(archive_path)
+
+
+def clear_old_logs():
+    """পুরনো সব .log ফাইল পরিষ্কার করে মুছে ফেলা ফাইলের সংখ্যা ফেরত দেয়।"""
+    if not os.path.exists(LOG_DIR):
+        return 0
+    removed = 0
+    for fname in os.listdir(LOG_DIR):
+        if fname.endswith(".log"):
+            fpath = os.path.join(LOG_DIR, fname)
+            try:
+                os.remove(fpath)
+                removed += 1
+            except Exception:
+                pass
+    return removed
+
+
+def check_sub_bots_ram_limits():
+    """চলমান সাব-বটগুলোর RAM ব্যবহার পরীক্ষা করে নির্ধারিত সীমা ছাড়ালে লগে সতর্কবার্তা লিখে।"""
+    if not HAS_PSUTIL:
+        return
+    with db_lock:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute("SELECT user_id, ram_mb FROM users")
+        user_ram_map = {str(r["user_id"]): int(r["ram_mb"] or 256) for r in cur.fetchall()}
+        conn.close()
+
+    for pkey, proc in list(running_processes.items()):
+        if not proc or proc.poll() is not None:
+            ram_warned_bots.discard(pkey)
+            continue
+        uid = pkey.split("_", 1)[0]
+        allowed_ram = user_ram_map.get(uid, 256)
+        try:
+            used_ram = psutil.Process(proc.pid).memory_info().rss / (1024 * 1024)
+            if used_ram > allowed_ram and pkey not in ram_warned_bots:
+                ram_warned_bots.add(pkey)
+                log_path = os.path.join(LOG_DIR, f"{pkey}.log")
+                with open(log_path, "a", encoding="utf-8") as lf:
+                    lf.write(
+                        f"\n[RAM Warning] {time.strftime('%Y-%m-%d %H:%M:%S')}: "
+                        f"Using {used_ram:.1f} MB (limit: {allowed_ram} MB).\n"
+                    )
+        except Exception:
+            pass
 
 
 def get_payment_numbers():
@@ -833,6 +960,7 @@ def main_menu(message):
         types.KeyboardButton("📤 ফাইল আপলোড করুন"),
         types.KeyboardButton("📂 আমার ফাইলসমূহ"),
         types.KeyboardButton("💎 প্ল্যান কিনুন"),
+        types.KeyboardButton("💰 অ্যাড ব্যালেন্স"),
         types.KeyboardButton("🎁 রেফারেল"),
         types.KeyboardButton("👤 প্রোফাইল"),
         types.KeyboardButton("📊 সার্ভার স্ট্যাটাস"),
@@ -897,15 +1025,126 @@ def stop_user_bots(user_id_str):
                     proc.wait(timeout=2)
                 except Exception:
                     proc.kill()
+            ram_warned_bots.discard(key)
             stopped_files.append(key[len(prefix) :])
     return stopped_files
 
 
+def _can_auto_restart(process_key):
+    """নির্দিষ্ট সময়ের মধ্যে সাব-বটটি বারবার ক্র্যাশ করছে কি না তা যাচাই করে।"""
+    now = time.time()
+    hist = [t for t in restart_history.get(process_key, []) if (now - t) <= RESTART_WINDOW_SECONDS]
+    restart_history[process_key] = hist
+    if len(hist) >= MAX_AUTO_RESTARTS:
+        return False
+    return True
+
+
+def _record_auto_restart(process_key):
+    now = time.time()
+    hist = [t for t in restart_history.get(process_key, []) if (now - t) <= RESTART_WINDOW_SECONDS]
+    hist.append(now)
+    restart_history[process_key] = hist
+
+
+def self_keepalive_loop():
+    """বট যাতে সহজে আইডল/ঘুমন্ত না হয়ে পড়ে সেজন্য নির্দিষ্ট সময় পর পর নিজের ওয়েব এন্ডপয়েন্টে পিং করে।"""
+    port = int(os.environ.get("PORT", 8080))
+    target_url = SELF_PING_URL or f"http://127.0.0.1:{port}/"
+    time.sleep(5)
+    while True:
+        try:
+            req = urllib.request.Request(target_url, method="GET")
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                _ = resp.status
+        except Exception:
+            pass
+        time.sleep(max(30, SELF_PING_INTERVAL))
+
+
+def auto_recover_active_bots(force_start_all=False):
+    """অ্যাক্টিভ প্ল্যান স্লট থাকা বটগুলো কোনো কারণে বন্ধ বা ক্র্যাশ হয়ে গেলে অটোমেটিক আবার চালু করে।"""
+    if not AUTO_RESTART_BOTS and not force_start_all:
+        return 0
+    now = time.time()
+    with db_lock:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT s.user_id, s.assigned_file, u.username, u.banned
+            FROM user_plan_slots s
+            JOIN users u ON s.user_id = u.user_id
+            WHERE s.expiry > ? AND s.assigned_file != '' AND COALESCE(u.banned, 0) = 0
+            """,
+            (now,),
+        )
+        active_rows = [dict(r) for r in cur.fetchall()]
+        conn.close()
+
+    started_now = 0
+    for item in active_rows:
+        uid = str(item["user_id"])
+        fname = (item.get("assigned_file") or "").strip()
+        if not fname:
+            continue
+        pkey = f"{uid}_{fname}"
+        proc = running_processes.get(pkey)
+        if proc is None or proc.poll() is not None:
+            fpath = os.path.join(UPLOAD_DIR, uid, fname)
+            if os.path.exists(fpath):
+                log_path = os.path.join(LOG_DIR, f"{pkey}.log")
+                if not force_start_all and not _can_auto_restart(pkey):
+                    try:
+                        with open(log_path, "a", encoding="utf-8") as lf:
+                            lf.write(
+                                f"\n[Auto-Restart Guard] {time.strftime('%Y-%m-%d %H:%M:%S')}: "
+                                f"Max auto-restarts ({MAX_AUTO_RESTARTS}) reached within {RESTART_WINDOW_SECONDS}s. Paused to prevent loop.\n"
+                            )
+                    except Exception:
+                        pass
+                    continue
+                try:
+                    if force_start_all:
+                        restart_history.pop(pkey, None)
+                    else:
+                        _record_auto_restart(pkey)
+                    log_file = open(log_path, "a", encoding="utf-8")
+                    log_file.write(
+                        f"\n--- Auto-restarted at {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n"
+                    )
+                    log_file.flush()
+                    new_proc = subprocess.Popen(
+                        ["python", fpath],
+                        stdout=log_file,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                    )
+                    running_processes[pkey] = new_proc
+                    started_now += 1
+                except Exception:
+                    pass
+    return started_now
+
+
 def expiry_monitor_loop():
-    """ব্যাকগ্রাউন্ডে ইউজারের প্ল্যান ও প্রতিটি প্ল্যান স্লটের মেয়াদ যাচাই করে, সতর্কবার্তা পাঠায় এবং মেয়াদ শেষ হলে বট বন্ধ করে।"""
+    """ব্যাকগ্রাউন্ডে ইউজারের প্ল্যান ও প্রতিটি প্ল্যান স্লটের মেয়াদ যাচাই করে, বন্ধ বট অটো চালু করে এবং মেয়াদ শেষ হলে বট বন্ধ করে।"""
+    loop_counter = 0
     while True:
         try:
             now = time.time()
+            loop_counter += 1
+            cleanup_expired_slots_and_sync_limits()
+            auto_recover_active_bots(force_start_all=False)
+            check_sub_bots_ram_limits()
+
+            # প্রতি ৩০ চক্রে (~৩০ মিনিটে) একটি অটো-ব্যাকআপ নেওয়া
+            if loop_counter % 30 == 0:
+                try:
+                    create_system_backup()
+                except Exception:
+                    pass
+
             with db_lock:
                 conn = get_conn()
                 cur = conn.cursor()
@@ -1020,6 +1259,199 @@ def send_welcome(message):
     bot.send_message(
         message.chat.id, text, parse_mode="Markdown", reply_markup=main_menu(message)
     )
+
+
+# ================= 💰 অ্যাড ব্যালেন্স (১ টাকা থেকে আনলিমিটেড) =================
+@bot.message_handler(func=lambda m: m.text == "💰 অ্যাড ব্যালেন্স")
+def add_balance_menu(message):
+    if check_banned(message):
+        return
+    user = ensure_user(message)
+    wallet_bal = float(user.get("wallet_balance", 0.0))
+
+    markup = types.InlineKeyboardMarkup(row_width=3)
+    markup.add(
+        types.InlineKeyboardButton("📲 বিকাশ", callback_data="deposit_method|bkash"),
+        types.InlineKeyboardButton("📲 নগদ", callback_data="deposit_method|nagad"),
+        types.InlineKeyboardButton("📲 রকেট", callback_data="deposit_method|rocket"),
+    )
+    text = (
+        f"💰 **ওয়ালেট ব্যালেন্স অ্যাড করুন**\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"• বর্তমান ব্যালেন্স: **{_format_bdt(wallet_bal)}**\n"
+        f"• সর্বনিম্ন ডিপোজিট: **৳১** (১ টাকা থেকে আনলিমিটেড টাকা অ্যাড করতে পারবেন)\n\n"
+        f"নিচ থেকে পেমেন্ট মাধ্যম নির্বাচন করুন:"
+    )
+    bot.send_message(
+        message.chat.id, text, parse_mode="Markdown", reply_markup=markup
+    )
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("deposit_method|"))
+def select_deposit_method(call):
+    method_key = call.data.split("|", 1)[1]
+    if method_key not in {"bkash", "nagad", "rocket"}:
+        bot.answer_callback_query(call.id, "সঠিক মাধ্যম নির্বাচন করুন।")
+        return
+
+    method_label = PAYMENT_METHODS.get(method_key, method_key)
+    bot.answer_callback_query(call.id)
+    msg = bot.send_message(
+        call.message.chat.id,
+        f"💵 **{method_label}**-এর মাধ্যমে আপনার ওয়ালেটে কত টাকা অ্যাড করতে চান তা লিখুন (সর্বনিম্ন `1` টাকা থেকে আনলিমিটেড, যেমন: `1`, `50`, `250`, `1000`):",
+        parse_mode="Markdown",
+    )
+    bot.register_next_step_handler(msg, enter_deposit_amount, method_key)
+
+
+def enter_deposit_amount(message, method_key):
+    if check_banned(message):
+        return
+    raw_txt = (message.text or "").strip()
+    try:
+        amount = float(raw_txt)
+    except ValueError:
+        bot.send_message(
+            message.chat.id,
+            "❌ সঠিক টাকার পরিমাণ সংখ্যায় লিখুন (যেমন: `1` বা `100`)। আবার **'💰 অ্যাড ব্যালেন্স'** বাটনে চাপুন।",
+            parse_mode="Markdown",
+        )
+        return
+
+    if amount < MIN_DEPOSIT_AMOUNT:
+        bot.send_message(
+            message.chat.id,
+            "❌ সর্বনিম্ন **৳১** (১ টাকা) অ্যাড করতে হবে। আবার **'💰 অ্যাড ব্যালেন্স'** বাটনে চাপুন।",
+            parse_mode="Markdown",
+        )
+        return
+
+    pay_nums = get_payment_numbers()
+    selected_num = pay_nums.get(method_key, "01XXXXXXXXX")
+    method_label = PAYMENT_METHODS.get(method_key, method_key)
+    amount_txt = _format_bdt(amount)
+
+    text = (
+        f"💳 **ওয়ালেট ডিপোজিট ({method_label})**\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"📞 নম্বর (Send Money / Personal): `{selected_num}`\n"
+        f"💰 টাকার পরিমাণ: **{amount_txt}**\n\n"
+        f"উপরের নম্বরে **{amount_txt}** পাঠানোর পর **Transaction ID** অথবা **যে বিকাশ/নগদ/রকেট নম্বর থেকে টাকা পাঠিয়েছেন তার শেষ ৩-৪টি ডিজিট** লিখুন (যেমন: `4829` বা `TXN987654`)।\n"
+        f"📸 চাইলে **টাকা পাঠানোর স্ক্রিনশট**ও পাঠাতে পারেন।"
+    )
+    msg = bot.send_message(message.chat.id, text, parse_mode="Markdown")
+    bot.register_next_step_handler(msg, submit_deposit_proof, method_key, amount)
+
+
+def submit_deposit_proof(message, payment_method, amount):
+    if check_banned(message):
+        return
+
+    photo_file_id = ""
+    if message.photo:
+        photo_file_id = message.photo[-1].file_id
+
+    raw_proof = (message.text or message.caption or "").strip()
+    is_valid, proof_value, proof_type, err_msg = parse_payment_proof(
+        raw_proof, has_photo=bool(photo_file_id)
+    )
+    if not is_valid:
+        bot.send_message(message.chat.id, err_msg, parse_mode="Markdown")
+        return
+
+    user_id = str(message.from_user.id)
+    uname = message.from_user.username or message.from_user.first_name or ""
+    amount_val = float(amount)
+    amount_txt = _format_bdt(amount_val)
+
+    with db_lock:
+        conn = get_conn()
+        cur = conn.cursor()
+        if proof_type == "Transaction ID":
+            cur.execute("SELECT 1 FROM used_txids WHERE txid = ?", (proof_value,))
+            if cur.fetchone():
+                conn.close()
+                bot.send_message(
+                    message.chat.id,
+                    "❌ এই Transaction ID ইতিমধ্যে ব্যবহৃত হয়েছে।",
+                )
+                return
+
+        cur.execute(
+            "SELECT 1 FROM pending_payments WHERE user_id = ? AND txid = ? AND req_type = 'deposit'",
+            (user_id, proof_value),
+        )
+        if cur.fetchone():
+            conn.close()
+            bot.send_message(
+                message.chat.id,
+                "⚠️ এই ডিপোজিট রিকোয়েস্টটি ইতিমধ্যে পেন্ডিং অবস্থায় আছে। অ্যাডমিন অনুমোদনের জন্য অপেক্ষা করুন।",
+            )
+            return
+
+        req_id = f"dep_{user_id}_{int(time.time())}"
+        cur.execute(
+            """
+            INSERT INTO pending_payments
+                (req_id, user_id, username, plan_key, txid, proof_type, photo_file_id, payment_method, req_type, deposit_amount)
+            VALUES (?, ?, ?, 'wallet_deposit', ?, ?, ?, ?, 'deposit', ?)
+            """,
+            (
+                req_id,
+                user_id,
+                uname,
+                proof_value,
+                proof_type,
+                photo_file_id,
+                payment_method,
+                amount_val,
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+    method_label = PAYMENT_METHODS.get(payment_method, payment_method)
+    bot.send_message(
+        message.chat.id,
+        f"✅ আপনার ওয়ালেট ডিপোজিট রিকোয়েস্ট (**{amount_txt}** | **{method_label}** | {proof_type}: `{proof_value}`) অ্যাডমিনের কাছে পাঠানো হয়েছে। অনুমোদন পেলেই আপনার ওয়ালেটে টাকা যোগ হয়ে যাবে।",
+        parse_mode="Markdown",
+    )
+
+    admin_msg = (
+        f"💰 **নতুন ওয়ালেট ডিপোজিট রিকোয়েস্ট**\n"
+        f"👤 ইউজার: `{user_id}` (@{message.from_user.username or 'N/A'})\n"
+        f"💵 টাকার পরিমাণ: **{amount_txt}**\n"
+        f"💳 মাধ্যম: **{method_label}**\n"
+        f"🧾 ধরন: **{proof_type}**\n"
+        f"🔢 তথ্য: `{proof_value}`"
+        + ("\n📸 স্ক্রিনশট: সংযুক্ত আছে" if photo_file_id else "")
+    )
+    markup = types.InlineKeyboardMarkup()
+    markup.add(
+        types.InlineKeyboardButton(
+            "✅ Approve", callback_data=f"approve_pay|{req_id}"
+        ),
+        types.InlineKeyboardButton(
+            "❌ Reject", callback_data=f"reject_pay|{req_id}"
+        ),
+    )
+    for aid in ADMIN_IDS:
+        try:
+            if photo_file_id:
+                bot.send_photo(
+                    aid,
+                    photo_file_id,
+                    caption=admin_msg,
+                    parse_mode="Markdown",
+                    reply_markup=markup,
+                )
+            else:
+                bot.send_message(
+                    aid, admin_msg, parse_mode="Markdown", reply_markup=markup
+                )
+        except Exception:
+            pass
+# =========================================================================
 
 
 @bot.message_handler(func=lambda m: m.text == "🎁 রেফারেল")
@@ -1138,29 +1570,55 @@ def ask_for_file(message):
             return
 
         free_slots = [s for s in active_slots if not (s.get("assigned_file") or "").strip()]
+        existing_files = list(user.get("files", []))
         if not free_slots:
-            bot.send_message(
-                message.chat.id,
-                "⚠️ আপনার বর্তমান প্ল্যানের বট স্লট পূর্ণ হয়ে গেছে! প্রতিটি প্ল্যানে ১টি করে বট চালানো যায়। নতুন বট চালাতে **'💎 প্ল্যান কিনুন'** থেকে নতুন প্ল্যান কিনুন।",
-                parse_mode="Markdown",
-            )
+            if existing_files:
+                markup = types.InlineKeyboardMarkup(row_width=1)
+                for ef in existing_files:
+                    markup.add(
+                        types.InlineKeyboardButton(
+                            f"🔄 বিদ্যমান বট রিপ্লেস করুন: {ef}",
+                            callback_data=f"replace_prompt|{ef}",
+                        )
+                    )
+                bot.send_message(
+                    message.chat.id,
+                    "⚠️ আপনার খালি বট স্লট নেই! তবে বট ডিলিট না করেই নিচের বিদ্যমান বট ফাইলটি নতুন `.py` দিয়ে রিপ্লেস করতে পারেন, অথবা নতুন বট চালাতে **'💎 প্ল্যান কিনুন'** থেকে নতুন প্ল্যান কিনুন:",
+                    parse_mode="Markdown",
+                    reply_markup=markup,
+                )
+            else:
+                bot.send_message(
+                    message.chat.id,
+                    "⚠️ আপনার বর্তমান প্ল্যানের বট স্লট পূর্ণ হয়ে গেছে! প্রতিটি প্ল্যানে ১টি করে বট চালানো যায়। নতুন বট চালাতে **'💎 প্ল্যান কিনুন'** থেকে নতুন প্ল্যান কিনুন।",
+                    parse_mode="Markdown",
+                )
             return
 
     msg = bot.send_message(
         message.chat.id,
-        "📎 অনুগ্রহ করে আপনার পাইথন বট ফাইলটি পাঠান (ফাইলের শেষে `.py` থাকতে হবে, যেমন: `my_bot.py`):",
+        f"📎 অনুগ্রহ করে আপনার পাইথন বট ফাইলটি পাঠান (ফাইলের শেষে `.py` থাকতে হবে, সর্বোচ্চ সাইজ **{MAX_FILE_SIZE_MB:g} MB**, যেমন: `my_bot.py`):",
         parse_mode="Markdown",
     )
     bot.register_next_step_handler(msg, handle_uploaded_file)
 
 
-def handle_uploaded_file(message):
+def handle_uploaded_file(message, replace_target_file=None):
     if check_banned(message):
         return
     if not message.document:
         bot.send_message(
             message.chat.id,
             "❌ দয়া করে একটি ডকুমেন্ট ফাইল (`.py`) পাঠান।",
+            parse_mode="Markdown",
+        )
+        return
+
+    file_size = int(getattr(message.document, "file_size", 0) or 0)
+    if file_size > MAX_FILE_SIZE_BYTES:
+        bot.send_message(
+            message.chat.id,
+            f"❌ ফাইলটির সাইজ অনুমোদিত সীমা (**{MAX_FILE_SIZE_MB:g} MB**) ছাড়িয়ে গেছে! ছোট বা পরিচ্ছন্ন `.py` ফাইল পাঠান।",
             parse_mode="Markdown",
         )
         return
@@ -1177,7 +1635,37 @@ def handle_uploaded_file(message):
     user_id = str(message.from_user.id)
     now = time.time()
 
-    if not is_admin(message):
+    if replace_target_file:
+        old_target = os.path.basename(replace_target_file)
+        old_key = f"{user_id}_{old_target}"
+        old_proc = running_processes.pop(old_key, None)
+        if old_proc and old_proc.poll() is None:
+            old_proc.terminate()
+            try:
+                old_proc.wait(timeout=2)
+            except Exception:
+                old_proc.kill()
+        ram_warned_bots.discard(old_key)
+        old_path = os.path.join(UPLOAD_DIR, user_id, old_target)
+        if old_target != file_name and os.path.exists(old_path):
+            try:
+                os.remove(old_path)
+            except Exception:
+                pass
+        with db_lock:
+            conn = get_conn()
+            cur = conn.cursor()
+            cur.execute(
+                """
+                UPDATE user_plan_slots
+                SET assigned_file = ?
+                WHERE user_id = ? AND assigned_file = ?
+                """,
+                (file_name, user_id, old_target),
+            )
+            conn.commit()
+            conn.close()
+    elif not is_admin(message):
         with db_lock:
             conn = get_conn()
             cur = conn.cursor()
@@ -1206,6 +1694,13 @@ def handle_uploaded_file(message):
 
     file_info = bot.get_file(message.document.file_id)
     downloaded_file = bot.download_file(file_info.file_path)
+    if len(downloaded_file) > MAX_FILE_SIZE_BYTES:
+        bot.send_message(
+            message.chat.id,
+            f"❌ ফাইলটির সাইজ অনুমোদিত সীমা (**{MAX_FILE_SIZE_MB:g} MB**) ছাড়িয়ে গেছে!",
+            parse_mode="Markdown",
+        )
+        return
 
     user_folder = os.path.join(UPLOAD_DIR, user_id)
     os.makedirs(user_folder, exist_ok=True)
@@ -1214,23 +1709,38 @@ def handle_uploaded_file(message):
     with open(file_path, "wb") as f:
         f.write(downloaded_file)
 
+    restart_history.pop(f"{user_id}_{file_name}", None)
+    ram_warned_bots.discard(f"{user_id}_{file_name}")
+
     user = ensure_user(message)
     files_list = list(user.get("files", []))
-    if file_name not in files_list:
-        files_list.append(file_name)
+    if replace_target_file:
+        old_target = os.path.basename(replace_target_file)
+        files_list = [file_name if x == old_target else x for x in files_list]
+        if file_name not in files_list:
+            files_list.append(file_name)
         update_user_files(user_id, files_list)
-
-    bot.send_message(
-        message.chat.id,
-        f"✅ `{file_name}` আপলোড হয়েছে! বট চালু করা হচ্ছে...",
-        parse_mode="Markdown",
-    )
+        bot.send_message(
+            message.chat.id,
+            f"🔄 `{old_target}` রিপ্লেস হয়ে নতুন `{file_name}` আপলোড হয়েছে! বট চালু করা হচ্ছে...",
+            parse_mode="Markdown",
+        )
+    else:
+        if file_name not in files_list:
+            files_list.append(file_name)
+            update_user_files(user_id, files_list)
+        bot.send_message(
+            message.chat.id,
+            f"✅ `{file_name}` আপলোড হয়েছে! বট চালু করা হচ্ছে...",
+            parse_mode="Markdown",
+        )
     start_bot_process(message.chat.id, user_id, file_name, file_path)
 
 
 def start_bot_process(chat_id, user_id, file_name, file_path):
     process_key = f"{user_id}_{file_name}"
     log_path = os.path.join(LOG_DIR, f"{process_key}.log")
+    ram_warned_bots.discard(process_key)
 
     old_proc = running_processes.get(process_key)
     if old_proc and old_proc.poll() is None:
@@ -1339,6 +1849,7 @@ def my_files(message):
                 "🔄 রিস্টার্ট", callback_data=f"restart|{f}"
             ),
             types.InlineKeyboardButton("⏹ স্টপ", callback_data=f"stop|{f}"),
+            types.InlineKeyboardButton("📤 রিপ্লেস", callback_data=f"replace_prompt|{f}"),
             types.InlineKeyboardButton("📜 লগ দেখুন", callback_data=f"log|{f}"),
             types.InlineKeyboardButton("🗑 ডিলিট", callback_data=f"del|{f}"),
         )
@@ -1352,13 +1863,23 @@ def my_files(message):
 
 
 @bot.callback_query_handler(
-    func=lambda call: call.data.startswith(("restart|", "stop|", "log|", "del|"))
+    func=lambda call: call.data.startswith(("restart|", "stop|", "replace_prompt|", "log|", "del|"))
 )
 def file_control(call):
     action, file_name = call.data.split("|", 1)
     user_id = str(call.from_user.id)
     process_key = f"{user_id}_{file_name}"
     file_path = os.path.join(UPLOAD_DIR, user_id, file_name)
+
+    if action == "replace_prompt":
+        bot.answer_callback_query(call.id)
+        msg = bot.send_message(
+            call.message.chat.id,
+            f"📤 `{file_name}` ফাইলটি রিপ্লেস করতে নতুন `.py` বট ফাইলটি পাঠান:",
+            parse_mode="Markdown",
+        )
+        bot.register_next_step_handler(msg, handle_uploaded_file, file_name)
+        return
 
     if action == "restart":
         if not is_admin_id(call.from_user.id, call.from_user.username or ""):
@@ -1386,6 +1907,7 @@ def file_control(call):
                     parse_mode="Markdown",
                 )
                 return
+        restart_history.pop(process_key, None)
         bot.answer_callback_query(call.id, "রিস্টার্ট হচ্ছে...")
         start_bot_process(call.message.chat.id, user_id, file_name, file_path)
 
@@ -1394,6 +1916,16 @@ def file_control(call):
         if proc and proc.poll() is None:
             proc.terminate()
         running_processes.pop(process_key, None)
+        ram_warned_bots.discard(process_key)
+        with db_lock:
+            conn = get_conn()
+            cur = conn.cursor()
+            cur.execute(
+                "UPDATE user_plan_slots SET assigned_file = '' WHERE user_id = ? AND assigned_file = ?",
+                (user_id, file_name),
+            )
+            conn.commit()
+            conn.close()
         bot.edit_message_text(
             f"⏹ `{file_name}` বন্ধ করা হয়েছে।",
             call.message.chat.id,
@@ -1415,6 +1947,8 @@ def file_control(call):
         if proc and proc.poll() is None:
             proc.terminate()
         running_processes.pop(process_key, None)
+        restart_history.pop(process_key, None)
+        ram_warned_bots.discard(process_key)
 
         if os.path.exists(file_path):
             os.remove(file_path)
@@ -1713,11 +2247,24 @@ def submit_txid(message, plan_key, payment_method="bkash"):
                 )
                 return
 
+        cur.execute(
+            "SELECT 1 FROM pending_payments WHERE user_id = ? AND txid = ? AND plan_key = ?",
+            (user_id, proof_value, plan_key),
+        )
+        if cur.fetchone():
+            conn.close()
+            bot.send_message(
+                message.chat.id,
+                "⚠️ এই পেমেন্ট রিকোয়েস্টটি ইতিমধ্যে পেন্ডিং অবস্থায় আছে। অ্যাডমিন অনুমোদনের জন্য অপেক্ষা করুন।",
+            )
+            return
+
         req_id = f"{user_id}_{int(time.time())}"
         cur.execute(
             """
-            INSERT INTO pending_payments (req_id, user_id, username, plan_key, txid, proof_type, photo_file_id, payment_method)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO pending_payments
+                (req_id, user_id, username, plan_key, txid, proof_type, photo_file_id, payment_method, req_type, deposit_amount)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'plan', 0.0)
             """,
             (
                 req_id,
@@ -1806,10 +2353,96 @@ def handle_payment_approval(call):
             )
             return
 
+        req_cols = set(req.keys())
         uid = req["user_id"]
         plan_key = req["plan_key"]
         txid = req["txid"]
         proof_type = req["proof_type"] or "Payment Proof"
+        req_type = req["req_type"] if "req_type" in req_cols and req["req_type"] else "plan"
+        deposit_amount = float(req["deposit_amount"] or 0.0) if "req_type" in req_cols else 0.0
+
+        # ওয়ালেট ডিপোজিট অনুমোদন বা বাতিল
+        if req_type == "deposit" or plan_key == "wallet_deposit":
+            if action == "approve_pay" and deposit_amount >= MIN_DEPOSIT_AMOUNT:
+                if proof_type == "Transaction ID":
+                    cur.execute(
+                        "INSERT OR IGNORE INTO used_txids (txid) VALUES (?)",
+                        (txid,),
+                    )
+                cur.execute("SELECT user_id FROM users WHERE user_id = ?", (uid,))
+                if cur.fetchone() is None:
+                    cur.execute(
+                        """
+                        INSERT INTO users (user_id, username, plan, file_limit, ram_mb, expiry, banned, warned_24h, expired_notified, files_json, wallet_balance)
+                        VALUES (?, '', 'Free', 0, 128, 0, 0, 0, 0, '[]', ?)
+                        """,
+                        (uid, deposit_amount),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        UPDATE users
+                        SET wallet_balance = COALESCE(wallet_balance, 0) + ?
+                        WHERE user_id = ?
+                        """,
+                        (deposit_amount, uid),
+                    )
+                cur.execute("DELETE FROM pending_payments WHERE req_id = ?", (req_id,))
+                conn.commit()
+                conn.close()
+
+                amt_txt = _format_bdt(deposit_amount)
+                status_line = f"✅ Deposit Approved ({amt_txt} | {proof_type}): `{txid}` for `{uid}`"
+                if call.message and call.message.photo:
+                    bot.edit_message_caption(
+                        status_line,
+                        call.message.chat.id,
+                        call.message.message_id,
+                        parse_mode="Markdown",
+                    )
+                else:
+                    bot.edit_message_text(
+                        status_line,
+                        call.message.chat.id,
+                        call.message.message_id,
+                        parse_mode="Markdown",
+                    )
+                try:
+                    bot.send_message(
+                        int(uid),
+                        f"🎉 আপনার ওয়ালেটে **{amt_txt}** সফলভাবে যোগ করা হয়েছে!",
+                        parse_mode="Markdown",
+                    )
+                except Exception:
+                    pass
+                return
+            else:
+                cur.execute("DELETE FROM pending_payments WHERE req_id = ?", (req_id,))
+                conn.commit()
+                conn.close()
+                status_line = f"❌ Deposit Rejected ({proof_type}): `{txid}` for `{uid}`"
+                if call.message and call.message.photo:
+                    bot.edit_message_caption(
+                        status_line,
+                        call.message.chat.id,
+                        call.message.message_id,
+                        parse_mode="Markdown",
+                    )
+                else:
+                    bot.edit_message_text(
+                        status_line,
+                        call.message.chat.id,
+                        call.message.message_id,
+                        parse_mode="Markdown",
+                    )
+                try:
+                    bot.send_message(
+                        int(uid),
+                        f"❌ আপনার ওয়ালেট ডিপোজিট রিকোয়েস্ট (`{txid}`) বাতিল করা হয়েছে।",
+                    )
+                except Exception:
+                    pass
+                return
 
         cur.execute("SELECT * FROM plans WHERE plan_key = ?", (plan_key,))
         plan_row = cur.fetchone()
@@ -2007,11 +2640,44 @@ def admin_panel(message):
             callback_data="admin_view_pending",
         ),
         types.InlineKeyboardButton(
+            "💵 ওয়ালেট ব্যালেন্স অ্যাডজাস্ট",
+            callback_data="admin_adjust_wallet",
+        ),
+        types.InlineKeyboardButton(
+            "🔎 ইউজার তথ্য দেখুন",
+            callback_data="admin_user_info",
+        ),
+        types.InlineKeyboardButton(
+            "✏️ প্ল্যান এডিট করুন",
+            callback_data="admin_edit_plan",
+        ),
+        types.InlineKeyboardButton(
+            "📣 ব্রডকাস্ট মেসেজ",
+            callback_data="admin_broadcast",
+        ),
+        types.InlineKeyboardButton(
             "💳 পেমেন্ট নম্বর সেট করুন",
             callback_data="admin_payment_numbers",
         ),
         types.InlineKeyboardButton(
-            "🛑 সব ইউজার বট বন্ধ করুন", callback_data="admin_stop_all"
+            "▶️ সব অ্যাক্টিভ বট চালু করুন",
+            callback_data="admin_start_all",
+        ),
+        types.InlineKeyboardButton(
+            "⛔ নির্দিষ্ট ইউজারের বট বন্ধ করুন",
+            callback_data="admin_stop_user_bots",
+        ),
+        types.InlineKeyboardButton(
+            "🧹 পুরনো লগ পরিষ্কার করুন",
+            callback_data="admin_clear_logs",
+        ),
+        types.InlineKeyboardButton(
+            "💾 ব্যাকআপ নিন",
+            callback_data="admin_backup_now",
+        ),
+        types.InlineKeyboardButton(
+            "🛑 সব ইউজার বট বন্ধ করুন",
+            callback_data="admin_stop_all",
         ),
     )
 
@@ -2030,6 +2696,432 @@ def admin_panel(message):
     )
     bot.send_message(
         message.chat.id, text, parse_mode="Markdown", reply_markup=markup
+    )
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "admin_stop_user_bots")
+def admin_stop_user_bots_prompt(call):
+    if not is_admin(call):
+        bot.answer_callback_query(
+            call.id, "শুধুমাত্র অ্যাডমিন এই বাটন ব্যবহার করতে পারবেন।", show_alert=True
+        )
+        return
+    bot.answer_callback_query(call.id)
+    msg = bot.send_message(
+        call.message.chat.id,
+        "⛔ যে ইউজারের সব চলমান বট বন্ধ করতে চান তার **User ID** লিখুন:",
+        parse_mode="Markdown",
+    )
+    bot.register_next_step_handler(msg, admin_stop_user_bots_step)
+
+
+def admin_stop_user_bots_step(message):
+    if not is_admin(message):
+        return
+    uid = (message.text or "").strip()
+    if not uid.isdigit():
+        bot.send_message(message.chat.id, "❌ সঠিক সংখ্যায় User ID লিখুন।")
+        return
+    stopped_files = stop_user_bots(uid)
+    if stopped_files:
+        joined = ", ".join(f"`{f}`" for f in stopped_files)
+        bot.send_message(
+            message.chat.id,
+            f"⛔ ইউজার `{uid}`-এর বটগুলো বন্ধ করা হয়েছে: {joined}",
+            parse_mode="Markdown",
+        )
+    else:
+        bot.send_message(
+            message.chat.id,
+            f"ℹ️ ইউজার `{uid}`-এর কোনো চলমান বট পাওয়া যায়নি।",
+            parse_mode="Markdown",
+        )
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "admin_clear_logs")
+def admin_clear_logs_callback(call):
+    if not is_admin(call):
+        bot.answer_callback_query(
+            call.id, "শুধুমাত্র অ্যাডমিন এই বাটন ব্যবহার করতে পারবেন।", show_alert=True
+        )
+        return
+    removed = clear_old_logs()
+    bot.answer_callback_query(call.id, f"{removed}টি লগ ফাইল মুছে ফেলা হয়েছে।")
+    bot.send_message(
+        call.message.chat.id,
+        f"🧹 মোট **{removed}**টি পুরনো লগ ফাইল পরিষ্কার করা হয়েছে।",
+        parse_mode="Markdown",
+    )
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "admin_backup_now")
+def admin_backup_now_callback(call):
+    if not is_admin(call):
+        bot.answer_callback_query(
+            call.id, "শুধুমাত্র অ্যাডমিন এই বাটন ব্যবহার করতে পারবেন।", show_alert=True
+        )
+        return
+    bot.answer_callback_query(call.id, "ব্যাকআপ তৈরি হচ্ছে...")
+    try:
+        archive_name = create_system_backup()
+        bot.send_message(
+            call.message.chat.id,
+            f"💾 ব্যাকআপ সফলভাবে তৈরি হয়েছে!\nফাইল: `{archive_name}`",
+            parse_mode="Markdown",
+        )
+    except Exception as e:
+        bot.send_message(
+            call.message.chat.id,
+            f"❌ ব্যাকআপ তৈরি করতে সমস্যা হয়েছে: `{e}`",
+            parse_mode="Markdown",
+        )
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "admin_start_all")
+def admin_start_all_bots(call):
+    if not is_admin(call):
+        bot.answer_callback_query(
+            call.id, "শুধুমাত্র অ্যাডমিন এই বাটন ব্যবহার করতে পারবেন।", show_alert=True
+        )
+        return
+    started_cnt = auto_recover_active_bots(force_start_all=True)
+    bot.answer_callback_query(call.id, f"{started_cnt}টি বট চালু করা হয়েছে।")
+    bot.send_message(
+        call.message.chat.id,
+        f"▶️ অ্যাডমিন অ্যাকশন: অ্যাক্টিভ স্লট থাকা **{started_cnt}**টি বট চালু করা হয়েছে।",
+        parse_mode="Markdown",
+    )
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "admin_edit_plan")
+def admin_edit_plan_menu(call):
+    if not is_admin(call):
+        bot.answer_callback_query(
+            call.id, "শুধুমাত্র অ্যাডমিন এই বাটন ব্যবহার করতে পারবেন।", show_alert=True
+        )
+        return
+    plans = get_all_plans()
+    if not plans:
+        bot.answer_callback_query(call.id, "কোনো প্ল্যান পাওয়া যায়নি।")
+        return
+
+    bot.answer_callback_query(call.id)
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    lines = ["✏️ **প্ল্যান এডিট করুন**", "━━━━━━━━━━━━━━━━━━"]
+    for pkey, pinfo in plans.items():
+        lines.append(
+            f"• `{pkey}` — **{pinfo['name']}** | {_format_price_bdt(pinfo['price'])} | {pinfo['days']} দিন"
+        )
+        markup.add(
+            types.InlineKeyboardButton(
+                f"✏️ {pinfo['name']} ({_format_price_bdt(pinfo['price'])}, {pinfo['days']}d)",
+                callback_data=f"edit_plan_key|{pkey}",
+            )
+        )
+    bot.send_message(
+        call.message.chat.id,
+        "\n".join(lines) + "\n\nযে প্ল্যানের দাম বা দিন বদলাতে চান তা নির্বাচন করুন:",
+        parse_mode="Markdown",
+        reply_markup=markup,
+    )
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("edit_plan_key|"))
+def admin_edit_plan_prompt(call):
+    if not is_admin(call):
+        bot.answer_callback_query(
+            call.id, "শুধুমাত্র অ্যাডমিন এই বাটন ব্যবহার করতে পারবেন।", show_alert=True
+        )
+        return
+    pkey = call.data.split("|", 1)[1]
+    plans = get_all_plans()
+    pinfo = plans.get(pkey)
+    if not pinfo:
+        bot.answer_callback_query(call.id, "প্ল্যানটি পাওয়া যায়নি।")
+        return
+
+    bot.answer_callback_query(call.id)
+    msg = bot.send_message(
+        call.message.chat.id,
+        f"✏️ **{pinfo['name']}** (`{pkey}`) এডিট করুন\n"
+        f"বর্তমান মূল্য: **{_format_price_bdt(pinfo['price'])}** | বর্তমান দিন: **{pinfo['days']}**\n\n"
+        f"নতুন মূল্য ও দিন লিখুন: `নতুন_দাম | নতুন_দিন`\n"
+        f"উদাহরণ: `300 | 30`",
+        parse_mode="Markdown",
+    )
+    bot.register_next_step_handler(msg, admin_edit_plan_save, pkey)
+
+
+def admin_edit_plan_save(message, pkey):
+    if not is_admin(message):
+        return
+    raw = (message.text or "").strip()
+    parts = [p.strip() for p in raw.split("|")]
+    if len(parts) != 2:
+        bot.send_message(
+            message.chat.id,
+            "❌ সঠিক ফরম্যাট লিখুন: `নতুন_দাম | নতুন_দিন` (যেমন: `300 | 30`)",
+            parse_mode="Markdown",
+        )
+        return
+    try:
+        new_price = float(parts[0])
+        new_days = int(parts[1])
+        if new_price < 0 or new_days <= 0:
+            raise ValueError()
+    except ValueError:
+        bot.send_message(
+            message.chat.id,
+            "❌ মূল্য (০ বা তার বেশি) ও দিন (১ বা তার বেশি) সঠিক সংখ্যায় লিখুন।",
+        )
+        return
+
+    new_dur_sec = float(new_days) * 86400.0
+    new_dur_label = _format_duration_label(new_dur_sec, new_days)
+
+    with db_lock:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute(
+            """
+            UPDATE plans
+            SET price = ?, days = ?, duration_seconds = ?, duration_label = ?
+            WHERE plan_key = ?
+            """,
+            (new_price, new_days, new_dur_sec, new_dur_label, pkey),
+        )
+        updated = cur.rowcount
+        conn.commit()
+        conn.close()
+
+    if updated:
+        bot.send_message(
+            message.chat.id,
+            f"✅ `{pkey}` প্ল্যান আপডেট হয়েছে!\n"
+            f"• নতুন মূল্য: **{_format_price_bdt(new_price)}**\n"
+            f"• নতুন মেয়াদ: **{new_dur_label}** ({new_days} দিন)",
+            parse_mode="Markdown",
+        )
+    else:
+        bot.send_message(message.chat.id, f"⚠️ `{pkey}` প্ল্যানটি পাওয়া যায়নি।")
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "admin_adjust_wallet")
+def admin_adjust_wallet_prompt(call):
+    if not is_admin(call):
+        bot.answer_callback_query(
+            call.id, "শুধুমাত্র অ্যাডমিন এই বাটন ব্যবহার করতে পারবেন।", show_alert=True
+        )
+        return
+    bot.answer_callback_query(call.id)
+    msg = bot.send_message(
+        call.message.chat.id,
+        "💵 **ওয়ালেট ব্যালেন্স অ্যাডজাস্ট করুন**\n"
+        "লিখুন: `ইউজার_আইডি | +টাকা` অথবা `ইউজার_আইডি | -টাকা`\n"
+        "উদাহরণ:\n"
+        "• `123456789 | +50` (৫০ টাকা যোগ হবে)\n"
+        "• `123456789 | -20` (২০ টাকা কাটা হবে)",
+        parse_mode="Markdown",
+    )
+    bot.register_next_step_handler(msg, admin_adjust_wallet_step)
+
+
+def admin_adjust_wallet_step(message):
+    if not is_admin(message):
+        return
+    raw = (message.text or "").strip()
+    parts = [p.strip() for p in raw.split("|")]
+    if len(parts) != 2 or not parts[0].isdigit():
+        bot.send_message(
+            message.chat.id,
+            "❌ সঠিক ফরম্যাট লিখুন। যেমন: `123456789 | +50` বা `123456789 | -20`",
+            parse_mode="Markdown",
+        )
+        return
+
+    uid = parts[0]
+    try:
+        delta = float(parts[1])
+    except ValueError:
+        bot.send_message(message.chat.id, "❌ সঠিক টাকার পরিমাণ লিখুন।")
+        return
+
+    with db_lock:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute("SELECT wallet_balance FROM users WHERE user_id = ?", (uid,))
+        row = cur.fetchone()
+        if row is None:
+            cur.execute(
+                """
+                INSERT INTO users (user_id, username, plan, file_limit, ram_mb, expiry, banned, warned_24h, expired_notified, files_json, wallet_balance)
+                VALUES (?, '', 'Free', 0, 128, 0, 0, 0, 0, '[]', 0.0)
+                """,
+                (uid,),
+            )
+            cur_bal = 0.0
+        else:
+            cur_bal = float(row["wallet_balance"] or 0.0)
+
+        new_bal = max(0.0, cur_bal + delta)
+        actual_change = new_bal - cur_bal
+        cur.execute(
+            "UPDATE users SET wallet_balance = ? WHERE user_id = ?",
+            (new_bal, uid),
+        )
+        conn.commit()
+        conn.close()
+
+    bot.send_message(
+        message.chat.id,
+        f"✅ ইউজার `{uid}`-এর ওয়ালেট আপডেট হয়েছে!\n"
+        f"• পরিবর্তন: **{_format_bdt(actual_change)}**\n"
+        f"• নতুন ব্যালেন্স: **{_format_bdt(new_bal)}**",
+        parse_mode="Markdown",
+    )
+    try:
+        if actual_change >= 0:
+            bot.send_message(
+                int(uid),
+                f"💰 অ্যাডমিন আপনার ওয়ালেটে **{_format_bdt(actual_change)}** যোগ করেছেন। বর্তমান ব্যালেন্স: **{_format_bdt(new_bal)}**।",
+                parse_mode="Markdown",
+            )
+        else:
+            bot.send_message(
+                int(uid),
+                f"💰 অ্যাডমিন আপনার ওয়ালেট থেকে **{_format_bdt(abs(actual_change))}** সমন্বয় করেছেন। বর্তমান ব্যালেন্স: **{_format_bdt(new_bal)}**।",
+                parse_mode="Markdown",
+            )
+    except Exception:
+        pass
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "admin_user_info")
+def admin_user_info_prompt(call):
+    if not is_admin(call):
+        bot.answer_callback_query(
+            call.id, "শুধুমাত্র অ্যাডমিন এই বাটন ব্যবহার করতে পারবেন।", show_alert=True
+        )
+        return
+    bot.answer_callback_query(call.id)
+    msg = bot.send_message(
+        call.message.chat.id,
+        "🔎 যে ইউজারের তথ্য দেখতে চান তার **User ID** লিখুন:",
+        parse_mode="Markdown",
+    )
+    bot.register_next_step_handler(msg, admin_user_info_step)
+
+
+def admin_user_info_step(message):
+    if not is_admin(message):
+        return
+    uid = (message.text or "").strip()
+    if not uid.isdigit():
+        bot.send_message(message.chat.id, "❌ সঠিক সংখ্যায় User ID লিখুন।")
+        return
+
+    rec = get_user_record(uid)
+    if not rec:
+        bot.send_message(
+            message.chat.id, f"⚠️ `{uid}` আইডির কোনো ইউজার ডাটাবেজে পাওয়া যায়নি।"
+        )
+        return
+
+    slots = get_active_plan_slots(uid)
+    now = time.time()
+    exp_val = float(rec.get("expiry", 0) or 0)
+    if slots:
+        max_exp = max(float(s.get("expiry", 0)) for s in slots)
+        exp_txt = _format_remaining_time(max_exp - now)
+    elif exp_val > now:
+        exp_txt = _format_remaining_time(exp_val - now)
+    else:
+        exp_txt = "মেয়াদ শেষ / নেই"
+
+    running_list = []
+    for fn in rec.get("files", []):
+        pkey = f"{uid}_{fn}"
+        is_run, _, _, _ = get_process_stats(pkey)
+        running_list.append(f"`{fn}` ({'🟢 চালু' if is_run else '⏹ বন্ধ'})")
+
+    slot_lines = ""
+    if slots:
+        slot_lines = "\n📦 **অ্যাক্টিভ স্লট:**\n" + "\n".join(
+            f"  • {s['plan_name']} — {_format_remaining_time(float(s['expiry']) - now)} | বট: `{s.get('assigned_file') or 'খালি'}`"
+            for s in slots
+        )
+
+    files_txt = ", ".join(running_list) if running_list else "নেই"
+    ban_txt = "🚫 ব্যানড" if rec.get("banned") else "✅ সক্রিয়"
+    uname_txt = f"@{rec['username']}" if rec.get("username") else "N/A"
+
+    text = (
+        f"🔎 **ইউজার তথ্য (`{uid}`)**\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"• ইউজারনেম: {uname_txt}\n"
+        f"• স্ট্যাটাস: {ban_txt}\n"
+        f"• প্ল্যান: **{rec.get('plan', 'Free')}**\n"
+        f"• মেয়াদ: **{exp_txt}**\n"
+        f"• ওয়ালেট ব্যালেন্স: **{_format_bdt(rec.get('wallet_balance', 0.0))}**\n"
+        f"• মোট রেফার: **{rec.get('referral_count', 0)} জন**\n"
+        f"• ফাইল/বটসমূহ: {files_txt}"
+        f"{slot_lines}"
+    )
+    bot.send_message(message.chat.id, text, parse_mode="Markdown")
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "admin_broadcast")
+def admin_broadcast_prompt(call):
+    if not is_admin(call):
+        bot.answer_callback_query(
+            call.id, "শুধুমাত্র অ্যাডমিন এই বাটন ব্যবহার করতে পারবেন।", show_alert=True
+        )
+        return
+    bot.answer_callback_query(call.id)
+    msg = bot.send_message(
+        call.message.chat.id,
+        "📣 **ব্রডকাস্ট মেসেজ**\n"
+        "সব ইউজারকে যে ঘোষণা বা আপডেট মেসেজ পাঠাতে চান তা লিখে পাঠান:",
+        parse_mode="Markdown",
+    )
+    bot.register_next_step_handler(msg, admin_broadcast_step)
+
+
+def admin_broadcast_step(message):
+    if not is_admin(message):
+        return
+    bcast_txt = (message.text or "").strip()
+    if not bcast_txt:
+        bot.send_message(message.chat.id, "❌ খালি ব্রডকাস্ট মেসেজ পাঠানো যাবে না।")
+        return
+
+    with db_lock:
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute("SELECT user_id FROM users WHERE COALESCE(banned, 0) = 0")
+        all_uids = [str(r["user_id"]) for r in cur.fetchall()]
+        conn.close()
+
+    sent_cnt = 0
+    failed_cnt = 0
+    formatted_msg = (
+        f"📣 **অ্যাডমিন ঘোষণা / আপডেট**\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"{bcast_txt}"
+    )
+    for uid in all_uids:
+        if not uid.isdigit():
+            continue
+        try:
+            bot.send_message(int(uid), formatted_msg, parse_mode="Markdown")
+            sent_cnt += 1
+        except Exception:
+            failed_cnt += 1
+
+    bot.send_message(
+        message.chat.id,
+        f"✅ ব্রডকাস্ট সম্পন্ন হয়েছে!\n• সফলভাবে পৌঁছেছে: **{sent_cnt}** জনকে\n• ব্যর্থ/ব্লকড: **{failed_cnt}** জন",
+        parse_mode="Markdown",
     )
 
 
@@ -2157,7 +3249,12 @@ def admin_view_pending_payments(call):
         uid = req["user_id"]
         uname = req.get("username") or "N/A"
         plan_key = req["plan_key"]
-        plan_name = plans.get(plan_key, {}).get("name", plan_key)
+        req_type = req.get("req_type") or "plan"
+        dep_amt = float(req.get("deposit_amount") or 0.0)
+        if req_type == "deposit" or plan_key == "wallet_deposit":
+            plan_name = f"ওয়ালেট ডিপোজিট ({_format_bdt(dep_amt)})"
+        else:
+            plan_name = plans.get(plan_key, {}).get("name", plan_key)
         proof_type = req.get("proof_type") or "Payment Proof"
         txid = req["txid"]
         photo_file_id = req.get("photo_file_id") or ""
@@ -2168,7 +3265,7 @@ def admin_view_pending_payments(call):
             f"⏳ **পেন্ডিং পেমেন্ট রিকোয়েস্ট**\n"
             f"🆔 Request ID: `{req_id}`\n"
             f"👤 ইউজার: `{uid}` (@{uname})\n"
-            f"📦 প্ল্যান: **{plan_name}**\n"
+            f"📦 বিবরণ: **{plan_name}**\n"
             f"💳 মাধ্যম: **{pm_label}**\n"
             f"🧾 ধরন: **{proof_type}**\n"
             f"🔢 তথ্য: `{txid}`"
@@ -2219,6 +3316,7 @@ def admin_stop_all_bots(call):
                 proc.kill()
             stopped += 1
         running_processes.pop(key, None)
+        ram_warned_bots.discard(key)
 
     bot.answer_callback_query(call.id, f"{stopped}টি বট বন্ধ করা হয়েছে।")
     bot.send_message(
@@ -2410,12 +3508,15 @@ def start_polling_safely():
                     bot.remove_webhook()
                 except Exception:
                     pass
-                time.sleep(6)
+                time.sleep(5)
             else:
-                time.sleep(4)
+                time.sleep(2)
 
 
 init_db()
+cleanup_expired_slots_and_sync_limits()
 threading.Thread(target=run_web_server, daemon=True).start()
+threading.Thread(target=self_keepalive_loop, daemon=True).start()
 threading.Thread(target=expiry_monitor_loop, daemon=True).start()
+auto_recover_active_bots(force_start_all=True)
 start_polling_safely()
